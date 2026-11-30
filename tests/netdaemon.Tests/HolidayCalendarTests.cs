@@ -85,38 +85,34 @@ public class HolidayCalendarTests
     }
 
     [Theory]
-    [InlineData(true, false, false, 12, KitchenCabinetWled.LightMode.Off)]
-    [InlineData(true, false, true, 9, KitchenCabinetWled.LightMode.Off)]
-    [InlineData(false, true, false, 19, KitchenCabinetWled.LightMode.Evening)]
-    [InlineData(false, true, true, 21, KitchenCabinetWled.LightMode.Night)]
-    [InlineData(false, false, false, 23, KitchenCabinetWled.LightMode.Night)]
-    [InlineData(false, false, true, 2, KitchenCabinetWled.LightMode.Night)]
-    [InlineData(false, false, false, 6, KitchenCabinetWled.LightMode.Off)]
-    public void KitchenCabinetWled_DetermineStartupMode_RespectsDaylightAndNightMode(
+    [InlineData(true, false, false, KitchenCabinetWled.LightMode.Off)]
+    [InlineData(true, false, true, KitchenCabinetWled.LightMode.Off)]
+    [InlineData(false, true, false, KitchenCabinetWled.LightMode.Evening)]
+    [InlineData(false, true, true, KitchenCabinetWled.LightMode.Night)]
+    [InlineData(false, false, true, KitchenCabinetWled.LightMode.Night)]
+    [InlineData(false, false, false, KitchenCabinetWled.LightMode.Off)]
+    public void KitchenCabinetWled_DetermineMode_RespectsDaylightEveningAndNightMode(
         bool isDaylight,
         bool isEvening,
         bool isNightModeOn,
-        int localHour,
         KitchenCabinetWled.LightMode expected)
     {
-        var actual = KitchenCabinetWled.DetermineStartupMode(isDaylight, isEvening, isNightModeOn, localHour);
+        var actual = KitchenCabinetWled.DetermineMode(isDaylight, isEvening, isNightModeOn);
         Assert.Equal(expected, actual);
     }
 
     [Theory]
-    [InlineData(true, false, true, KitchenCabinetWled.LightMode.Off)]
-    [InlineData(true, false, false, KitchenCabinetWled.LightMode.Off)]
-    [InlineData(false, true, true, KitchenCabinetWled.LightMode.Night)]
-    [InlineData(false, true, false, KitchenCabinetWled.LightMode.Evening)]
-    [InlineData(false, false, true, KitchenCabinetWled.LightMode.Night)]
-    [InlineData(false, false, false, KitchenCabinetWled.LightMode.Off)]
-    public void KitchenCabinetWled_DetermineModeForNightModeChange_RespectsDaylight(
-        bool isDaylight,
-        bool isEvening,
+    [InlineData(false, 16, KitchenCabinetWled.LightMode.Evening)]
+    [InlineData(false, 22, KitchenCabinetWled.LightMode.Evening)]
+    [InlineData(false, 23, KitchenCabinetWled.LightMode.Off)]
+    [InlineData(true, 16, KitchenCabinetWled.LightMode.Night)]
+    [InlineData(true, 23, KitchenCabinetWled.LightMode.Night)]
+    public void KitchenCabinetWled_DetermineModeAtSunset_DoesNotMisclassifyAfternoonSunsetAsNight(
         bool isNightModeOn,
+        int localHour,
         KitchenCabinetWled.LightMode expected)
     {
-        var actual = KitchenCabinetWled.DetermineModeForNightModeChange(isDaylight, isEvening, isNightModeOn);
+        var actual = KitchenCabinetWled.DetermineModeAtSunset(isNightModeOn, localHour);
         Assert.Equal(expected, actual);
     }
 
