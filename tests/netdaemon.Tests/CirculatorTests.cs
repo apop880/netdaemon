@@ -230,6 +230,388 @@ public class CirculatorTests
         Assert.Equal(["on", "auto"], harness.FanModeCalls);
     }
 
+    [Fact]
+    public void Recirculate_RapidOffThenOn_GuardsAgainstShortCyclingFan()
+    {
+        var harness = new TestHarness(circulatorState: "Recirculate");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // User turns circulator Off after 5 min
+        harness.AdvanceBy(TimeSpan.FromMinutes(5));
+        harness.SetCirculator("Off");
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+
+        // Rapidly cycles back to Recirculate 30 seconds later (and flaps Off -> Recirculate again)
+        harness.AdvanceBy(TimeSpan.FromSeconds(30));
+        harness.SetCirculator("Recirculate");
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(15));
+        harness.SetCirculator("Off");
+        harness.AdvanceBy(TimeSpan.FromSeconds(15));
+        harness.SetCirculator("Recirculate");
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        // Must stay auto until full 5-min MinFanOffDuration elapses (4m left from 1m elapsed)
+        harness.AdvanceBy(TimeSpan.FromMinutes(3) + TimeSpan.FromSeconds(59));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(1));
+        Assert.Equal(["on", "auto", "on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void Fireplace_TimeoutThenRecirculate_RestsForRemaining45Min()
+    {
+        var harness = new TestHarness(circulatorState: "Fireplace");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // Fireplace reaches 4-hour timeout -> turns Off and sets fan auto
+        harness.AdvanceBy(TimeSpan.FromHours(4));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        Assert.Equal(["Off"], harness.SelectOptionCalls);
+        harness.SetCirculator("Off");
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+
+        // 1 minute later, user puts it right back into Recirculate
+        harness.AdvanceBy(TimeSpan.FromMinutes(1));
+        harness.SetCirculator("Recirculate");
+
+        // Must NOT restart fan immediately; rests for remaining 44 min
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.AdvanceBy(TimeSpan.FromMinutes(43) + TimeSpan.FromSeconds(59));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(1));
+        Assert.Equal(["on", "auto", "on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void Fireplace_ManualOffThenRecirculate_RestsForRemaining45Min()
+    {
+        var harness = new TestHarness(circulatorState: "Fireplace");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // User turns Fireplace Off after 1 hour, then selects Recirculate 30 seconds later
+        harness.AdvanceBy(TimeSpan.FromHours(1));
+        harness.SetCirculator("Off");
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(30));
+        harness.SetCirculator("Recirculate");
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        // Waits remaining 44m30s
+        harness.AdvanceBy(TimeSpan.FromMinutes(44) + TimeSpan.FromSeconds(29));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(1));
+        Assert.Equal(["on", "auto", "on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void Fireplace_RapidOffThenFireplace_GuardsAgainstShortCyclingFan()
+    {
+        var harness = new TestHarness(circulatorState: "Fireplace");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // Fireplace turns Off, then user immediately re-enables Fireplace 30 seconds later
+        harness.AdvanceBy(TimeSpan.FromHours(1));
+        harness.SetCirculator("Off");
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(30));
+        harness.SetCirculator("Fireplace");
+
+        // Must defer fan ON for remaining 4m30s
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.AdvanceBy(TimeSpan.FromMinutes(4) + TimeSpan.FromSeconds(29));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(1));
+        Assert.Equal(["on", "auto", "on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void Fireplace_ToRecirculateThenBackToFireplace_GuardsAgainstShortCyclingFan()
+    {
+        var harness = new TestHarness(circulatorState: "Fireplace");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // Switch Fireplace -> Recirculate (stops fan), then back to Fireplace 1 min later
+        harness.AdvanceBy(TimeSpan.FromMinutes(30));
+        harness.SetCirculator("Recirculate");
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+
+        harness.AdvanceBy(TimeSpan.FromMinutes(1));
+        harness.SetCirculator("Fireplace");
+
+        // Waits remaining 4 min of short-cycle guard
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.AdvanceBy(TimeSpan.FromMinutes(3) + TimeSpan.FromSeconds(59));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(1));
+        Assert.Equal(["on", "auto", "on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void Recirculate_BriefAwayThenHomeBounce_GuardsAgainstShortCyclingFan()
+    {
+        var harness = new TestHarness(circulatorState: "Recirculate");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // Brief GPS bounce Home -> Away -> Home within 1 minute
+        harness.AdvanceBy(TimeSpan.FromMinutes(5));
+        harness.SetHomeZoneCount(0);
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+
+        harness.AdvanceBy(TimeSpan.FromMinutes(1));
+        harness.SetHomeZoneCount(1);
+
+        // Must wait remaining 4 min before turning fan back on
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.AdvanceBy(TimeSpan.FromMinutes(3) + TimeSpan.FromSeconds(59));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(1));
+        Assert.Equal(["on", "auto", "on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void RapidOffRecirculateOff_BeforeStateEcho_StillSendsAutoAndGuardsRestart()
+    {
+        var harness = new TestHarness(circulatorState: "Off");
+        using var app = harness.CreateCirculator();
+
+        // Off -> Recirculate sends "on", but HA hasn't echoed fan_mode="on" yet
+        harness.SetCirculator("Recirculate");
+        Assert.Equal(["on"], harness.FanModeCalls);
+
+        // 1 second later user switches back to Off while cached fan_mode is still "auto"
+        harness.AdvanceBy(TimeSpan.FromSeconds(1));
+        harness.SetCirculator("Off");
+
+        // Must STILL send "auto" to cancel the in-flight "on" command
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        // Switching back to Recirculate 5 seconds later must be guarded for remaining MinFanOffDuration
+        harness.AdvanceBy(TimeSpan.FromSeconds(5));
+        harness.SetCirculator("Recirculate");
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromMinutes(4) + TimeSpan.FromSeconds(55));
+        Assert.Equal(["on", "auto", "on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void Fireplace_ToOffThenFireplace_BeforeStateEcho_StillAppliesShortCycleGuard()
+    {
+        var harness = new TestHarness(circulatorState: "Fireplace");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // Switch Fireplace -> Off: sends "auto", but HA hasn't echoed fan_mode="auto" yet (cache still says "on")
+        harness.SetCirculator("Off");
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        // 5 seconds later, switch back to Fireplace before HA echoes "auto"
+        harness.AdvanceBy(TimeSpan.FromSeconds(5));
+        harness.SetCirculator("Fireplace");
+
+        // Must NOT be fooled by stale "on" cache; must defer for short-cycle guard
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        // 5 seconds later (t=10s), delayed HA echo arrives confirming fan actually stopped
+        harness.AdvanceBy(TimeSpan.FromSeconds(5));
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+
+        // Must wait full 5 min from actual stop at t=10s (i.e. t=5m10s)
+        harness.AdvanceBy(TimeSpan.FromMinutes(4) + TimeSpan.FromSeconds(59));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(1));
+        Assert.Equal(["on", "auto", "on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void TransitionFromFireplaceToRecirculate_WhileThermostatUnavailable_StillRetriesFanAutoAndResumesCycle()
+    {
+        var harness = new TestHarness(circulatorState: "Fireplace");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // Thermostat goes unavailable, then user switches Fireplace -> Recirculate
+        harness.AdvanceBy(TimeSpan.FromHours(1));
+        harness.SetThermostatUnavailable();
+        harness.SetCirculator("Recirculate");
+        Assert.Equal(["on"], harness.FanModeCalls);
+
+        // Thermostat recovers 30 seconds later with fan still stuck on
+        harness.AdvanceBy(TimeSpan.FromSeconds(30));
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // 1-min auto-retry was NOT clobbered by the 45-min cycle timer -> turns fan auto at +1m
+        harness.AdvanceBy(TimeSpan.FromSeconds(30));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+
+        // 45-min post-fireplace rest still fires at 45m from transition
+        harness.AdvanceBy(TimeSpan.FromMinutes(43) + TimeSpan.FromSeconds(59));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(1));
+        Assert.Equal(["on", "auto", "on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void Recirculate_PausedOnAwayWhileThermostatUnavailable_StillResumesOnHome()
+    {
+        var harness = new TestHarness(circulatorState: "Recirculate");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // Thermostat drops unavailable, house goes Away (schedules fan-auto retry)
+        harness.SetThermostatUnavailable();
+        harness.SetHomeZoneCount(0);
+
+        // House returns Home while thermostat is still unavailable (auto-retry must NOT block resume)
+        harness.AdvanceBy(TimeSpan.FromMinutes(10));
+        harness.SetHomeZoneCount(1);
+
+        // Thermostat recovers as auto/idle -> fan was last known running, so short-cycle guard waits 5 min, then resumes ON
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+        harness.AdvanceBy(TimeSpan.FromMinutes(1));
+        Assert.Equal(["on"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromMinutes(4));
+        Assert.Equal(["on", "on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void Recirculate_ThermostatUnavailableDuringHeating_RecoversAndSchedulesNextCycle()
+    {
+        var harness = new TestHarness(circulatorState: "Recirculate");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // Heating starts (fan stays "on", cycle timer cancelled)
+        harness.AdvanceBy(TimeSpan.FromMinutes(5));
+        harness.SetThermostat(fanMode: "on", hvacAction: "heating");
+        Assert.Equal(["on"], harness.FanModeCalls);
+
+        // Thermostat drops unavailable mid-heating, then recovers after heating ended with fan still on
+        harness.AdvanceBy(TimeSpan.FromMinutes(5));
+        harness.SetThermostatUnavailable();
+        harness.AdvanceBy(TimeSpan.FromMinutes(10));
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // Must detect heating ended across the outage, drop fan to auto, and wait 45 min
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+
+        harness.AdvanceBy(TimeSpan.FromMinutes(44));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromMinutes(1));
+        Assert.Equal(["on", "auto", "on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void Recirculate_HeatingEndsWhileOff_ThenRecirculateStartedQuickly_GuardsAgainstShortCycling()
+    {
+        var harness = new TestHarness(circulatorState: "Off", hvacAction: "heating");
+        using var app = harness.CreateCirculator();
+
+        // Heating finishes while circulator is Off
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+
+        // User turns Recirculate on 1 minute later
+        harness.AdvanceBy(TimeSpan.FromMinutes(1));
+        harness.SetCirculator("Recirculate");
+
+        // Must wait remaining 4 min of short-cycle guard
+        Assert.Empty(harness.FanModeCalls);
+        harness.AdvanceBy(TimeSpan.FromMinutes(3) + TimeSpan.FromSeconds(59));
+        Assert.Empty(harness.FanModeCalls);
+
+        harness.AdvanceBy(TimeSpan.FromSeconds(1));
+        Assert.Equal(["on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void Recirculate_ToFireplaceWhileFanOn_KeepsFanRunningWithoutInterruption()
+    {
+        var harness = new TestHarness(circulatorState: "Recirculate");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // Switch directly to Fireplace while fan is already ON
+        harness.AdvanceBy(TimeSpan.FromMinutes(5));
+        harness.SetCirculator("Fireplace");
+
+        // No stop/start; fan stays continuously on past the original 15-min Recirculate window
+        harness.AdvanceBy(TimeSpan.FromMinutes(30));
+        Assert.Equal(["on"], harness.FanModeCalls);
+    }
+
+    [Fact]
+    public void Recirculate_OffDuringLongRestPhaseThenBackOn_StartsImmediately()
+    {
+        var harness = new TestHarness(circulatorState: "Recirculate");
+        using var app = harness.CreateCirculator();
+
+        Assert.Equal(["on"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "on", hvacAction: "fan");
+
+        // Complete 15-min ON phase -> enters 45-min rest
+        harness.AdvanceBy(TimeSpan.FromMinutes(15));
+        Assert.Equal(["on", "auto"], harness.FanModeCalls);
+        harness.SetThermostat(fanMode: "auto", hvacAction: "idle");
+
+        // Wait 20 min (> 5-min MinFanOffDuration), then cycle Off -> Recirculate
+        harness.AdvanceBy(TimeSpan.FromMinutes(20));
+        harness.SetCirculator("Off");
+        harness.AdvanceBy(TimeSpan.FromSeconds(10));
+        harness.SetCirculator("Recirculate");
+
+        // Fan has been off for 20+ min, so it can safely start immediately
+        Assert.Equal(["on", "auto", "on"], harness.FanModeCalls);
+    }
+
     private sealed class TestHarness
     {
         private readonly FakeHaContext _ha = new();
