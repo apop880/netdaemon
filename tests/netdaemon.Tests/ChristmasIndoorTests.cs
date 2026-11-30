@@ -9,14 +9,21 @@ using NetDaemon.HassModel.Entities;
 
 namespace netdaemon.Tests;
 
-public class ChristmasTreeTests
+public class ChristmasIndoorTests
 {
     private const string TreeEntityId = "light.christmas_tree";
     private const string TopperEntityId = "switch.tree_topper";
     private const string PlaylistEntityId = "input_boolean.christmas_tree_playlist";
     private const string ModeEntityId = "select.twinkly_49bf39_mode";
+    private const string OverCabinetEntityId = "light.over_cabinet_christmas_lights";
     private const string TokenUserId = "netdaemon-token-user";
     private const string HumanUserId = "human-user-id";
+
+    private static DateTimeOffset LocalTime(int year, int month, int day, int hour, int minute = 0)
+    {
+        var local = new DateTime(year, month, day, hour, minute, 0, DateTimeKind.Local);
+        return new DateTimeOffset(local, TimeZoneInfo.Local.GetUtcOffset(local));
+    }
 
     [Fact]
     public void TurningTreeOnAndOff_WithEffectChanges_SyncsTopperAndKeepsPlaylistEnabled()
@@ -58,7 +65,7 @@ public class ChristmasTreeTests
         harness.SetTree(state: "on", effect: "Sparkle", effectList: ["Sparkle", "CandyCane"], userId: null);
         Assert.Equal(["turn_on"], harness.TopperCalls);
 
-        harness.AdvanceBy(ChristmasTree.RotationInterval);
+        harness.AdvanceBy(ChristmasIndoor.RotationInterval);
         Assert.Single(harness.TreeTurnOnEffects);
         Assert.Equal("CandyCane", harness.TreeTurnOnEffects[0]);
     }
@@ -88,7 +95,7 @@ public class ChristmasTreeTests
         Assert.Empty(harness.PlaylistTurnOffCalls);
 
         // Next 10m rotates to "Sparkle"
-        harness.AdvanceBy(ChristmasTree.RotationInterval);
+        harness.AdvanceBy(ChristmasIndoor.RotationInterval);
         Assert.Equal(["CandyCane", "Sparkle"], harness.TreeTurnOnEffects);
     }
 
@@ -102,13 +109,13 @@ public class ChristmasTreeTests
             playlistState: "on");
         using var app = harness.CreateApp();
 
-        harness.AdvanceBy(ChristmasTree.RotationInterval);
+        harness.AdvanceBy(ChristmasIndoor.RotationInterval);
         Assert.Empty(harness.TreeTurnOnEffects);
 
         harness.SetTree(state: "on", effect: "Sparkle", effectList: ["Sparkle", "CandyCane"], userId: HumanUserId);
         harness.SetPlaylist("off");
 
-        harness.AdvanceBy(ChristmasTree.RotationInterval);
+        harness.AdvanceBy(ChristmasIndoor.RotationInterval);
         Assert.Empty(harness.TreeTurnOnEffects);
     }
 
@@ -137,7 +144,7 @@ public class ChristmasTreeTests
             playlistState: "on");
         using var app = harness.CreateApp();
 
-        harness.AdvanceBy(ChristmasTree.RotationInterval);
+        harness.AdvanceBy(ChristmasIndoor.RotationInterval);
         Assert.Equal(["CandyCane"], harness.TreeTurnOnEffects);
 
         // Coordinator poll updates effect 15s later with null UserId
@@ -186,9 +193,115 @@ public class ChristmasTreeTests
         using var app = harness.CreateApp();
 
         harness.SetTree(state: "on", effect: "Aurora", effectList: ["Aurora", "Twinkle"], userId: null);
-        harness.AdvanceBy(ChristmasTree.RotationInterval);
+        harness.AdvanceBy(ChristmasIndoor.RotationInterval);
 
         Assert.Equal(["Twinkle"], harness.TreeTurnOnEffects);
+    }
+
+    [Fact]
+    public void OverCabinetLights_TurnsOnAt5PmAndOffAt11Pm_WhenPlugAndTwinklyAvailable()
+    {
+        var harness = new TestHarness(
+            startTime: LocalTime(2026, 12, 5, 16, 30),
+            treeState: "off",
+            overCabinetState: "off");
+        using var app = harness.CreateApp();
+
+        Assert.Empty(harness.OverCabinetCalls);
+
+        // 4:59 PM -> still off
+        harness.AdvanceTo(LocalTime(2026, 12, 5, 16, 59));
+        Assert.Empty(harness.OverCabinetCalls);
+
+        // 5:00 PM -> turns on
+        harness.AdvanceTo(LocalTime(2026, 12, 5, 17, 0));
+        Assert.Equal(["turn_on"], harness.OverCabinetCalls);
+
+        // 10:59 PM -> still on
+        harness.AdvanceTo(LocalTime(2026, 12, 5, 22, 59));
+        Assert.Equal(["turn_on"], harness.OverCabinetCalls);
+
+        // 11:00 PM -> turns off
+        harness.AdvanceTo(LocalTime(2026, 12, 5, 23, 0));
+        Assert.Equal(["turn_on", "turn_off"], harness.OverCabinetCalls);
+    }
+
+    [Fact]
+    public void OverCabinetLights_SkipsEveningSchedule_WhenTwinklyDeactivated()
+    {
+        var harness = new TestHarness(
+            startTime: LocalTime(2026, 7, 10, 16, 30),
+            treeState: null, // Twinkly integration disabled in HA
+            overCabinetState: "off");
+        using var app = harness.CreateApp();
+
+        harness.AdvanceTo(LocalTime(2026, 7, 10, 17, 0));
+        Assert.Empty(harness.OverCabinetCalls);
+
+        // Even if the smart plug is repurposed and manually turned on off-season, 11 PM leaves it alone
+        harness.SetOverCabinet("on");
+        harness.AdvanceTo(LocalTime(2026, 7, 10, 23, 0));
+        Assert.Empty(harness.OverCabinetCalls);
+    }
+
+    [Fact]
+    public void OverCabinetLights_SkipsEveningSchedule_WhenPlugIsUnavailable()
+    {
+        var harness = new TestHarness(
+            startTime: LocalTime(2026, 12, 5, 16, 30),
+            treeState: "off",
+            overCabinetState: "unavailable");
+        using var app = harness.CreateApp();
+
+        harness.AdvanceTo(LocalTime(2026, 12, 5, 17, 0));
+        harness.AdvanceTo(LocalTime(2026, 12, 5, 23, 0));
+        Assert.Empty(harness.OverCabinetCalls);
+    }
+
+    [Fact]
+    public void OverCabinetLights_StillTurnsOffAt11Pm_IfTwinklyBrieflyUnavailable()
+    {
+        var harness = new TestHarness(
+            startTime: LocalTime(2026, 12, 5, 16, 30),
+            treeState: "off",
+            overCabinetState: "off");
+        using var app = harness.CreateApp();
+
+        harness.AdvanceTo(LocalTime(2026, 12, 5, 17, 0));
+        Assert.Equal(["turn_on"], harness.OverCabinetCalls);
+
+        // Twinkly drops Wi-Fi before 11 PM
+        harness.SetTree(state: "unavailable", effect: null, effectList: null, userId: null);
+
+        // 11 PM still turns off the lights that this automation turned on
+        harness.AdvanceTo(LocalTime(2026, 12, 5, 23, 0));
+        Assert.Equal(["turn_on", "turn_off"], harness.OverCabinetCalls);
+    }
+
+    [Fact]
+    public void OverCabinetLights_TurnsOnAtStartupOrWhenPluggedInMidEvening()
+    {
+        // Starting inside 5-11 PM window with season active turns on immediately
+        var startupHarness = new TestHarness(
+            startTime: LocalTime(2026, 12, 5, 18, 30),
+            treeState: "off",
+            overCabinetState: "off");
+        using (var app = startupHarness.CreateApp())
+        {
+            Assert.Equal(["turn_on"], startupHarness.OverCabinetCalls);
+        }
+
+        // Plugging in mid-evening (unavailable -> off) while Twinkly is active turns on immediately
+        var plugInHarness = new TestHarness(
+            startTime: LocalTime(2026, 12, 5, 19, 0),
+            treeState: "on",
+            overCabinetState: "unavailable");
+        using (var app = plugInHarness.CreateApp())
+        {
+            Assert.Empty(plugInHarness.OverCabinetCalls);
+            plugInHarness.SetOverCabinet("off");
+            Assert.Equal(["turn_on"], plugInHarness.OverCabinetCalls);
+        }
     }
 
     private sealed class TestHarness
@@ -199,14 +312,19 @@ public class ChristmasTreeTests
         public List<string> TopperCalls { get; } = [];
         public List<string> PlaylistTurnOffCalls { get; } = [];
         public List<string> TreeTurnOnEffects { get; } = [];
+        public List<string> OverCabinetCalls { get; } = [];
 
         public TestHarness(
-            string treeState = "off",
+            DateTimeOffset? startTime = null,
+            string? treeState = "off",
             string? treeEffect = null,
             string[]? effectList = null,
             string playlistState = "on",
-            string modeState = "movie")
+            string modeState = "movie",
+            string overCabinetState = "unavailable")
         {
+            _scheduler.AdvanceTo(startTime ?? LocalTime(2026, 12, 1, 14, 0));
+
             _ha.OnServiceCall = (domain, service, target, data) =>
             {
                 var entityIds = target?.EntityIds ?? [];
@@ -227,15 +345,28 @@ public class ChristmasTreeTests
                         TreeTurnOnEffects.Add(effect);
                     }
                 }
+                else if (domain == "light" && entityIds.Contains(OverCabinetEntityId))
+                {
+                    OverCabinetCalls.Add(service);
+                    if (service == "turn_on")
+                        _ha.SetState(OverCabinetEntityId, "on");
+                    else if (service == "turn_off")
+                        _ha.SetState(OverCabinetEntityId, "off");
+                }
             };
 
             _ha.SetState(TopperEntityId, treeState == "on" ? "on" : "off");
             _ha.SetState(PlaylistEntityId, playlistState);
             _ha.SetState(ModeEntityId, modeState);
-            _ha.SetState(TreeEntityId, treeState, BuildTreeAttributes(treeEffect, effectList));
+            _ha.SetState(OverCabinetEntityId, overCabinetState);
+
+            if (treeState is not null)
+            {
+                _ha.SetState(TreeEntityId, treeState, BuildTreeAttributes(treeEffect, effectList));
+            }
         }
 
-        public ChristmasTree CreateApp()
+        public ChristmasIndoor CreateApp()
         {
             var entities = new Entities(_ha);
             var config = new ConfigurationBuilder()
@@ -245,10 +376,12 @@ public class ChristmasTreeTests
                 })
                 .Build();
 
-            return new ChristmasTree(NullLogger<ChristmasTree>.Instance, entities, _scheduler, config);
+            return new ChristmasIndoor(NullLogger<ChristmasIndoor>.Instance, entities, _scheduler, config);
         }
 
         public void AdvanceBy(TimeSpan delta) => _scheduler.AdvanceBy(delta);
+
+        public void AdvanceTo(DateTimeOffset time) => _scheduler.AdvanceTo(time);
 
         public void SetTree(string state, string? effect, string[]? effectList, string? userId) =>
             _ha.SetState(TreeEntityId, state, BuildTreeAttributes(effect, effectList), userId);
@@ -258,6 +391,9 @@ public class ChristmasTreeTests
 
         public void SetMode(string state, string? userId) =>
             _ha.SetState(ModeEntityId, state, null, userId);
+
+        public void SetOverCabinet(string state) =>
+            _ha.SetState(OverCabinetEntityId, state);
 
         private static object? BuildTreeAttributes(string? effect, string[]? effectList)
         {
