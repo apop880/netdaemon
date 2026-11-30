@@ -1,5 +1,11 @@
+using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
+using System.Reactive.Disposables;
+using System.Text;
 using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
 using NetDaemon.Extensions.Scheduler;
 using Occurify;
 using Occurify.Astro;
@@ -10,7 +16,7 @@ using Occurify.TimeZones;
 namespace HomeAssistantApps;
 
 [NetDaemonApp]
-public class KitchenCabinetWled
+public class KitchenCabinetWled : IDisposable
 {
     public enum LightMode
     {
@@ -20,6 +26,13 @@ public class KitchenCabinetWled
     }
 
     internal const int FullBrightness = 255;
+    internal const string DefaultEveningTag = "Evening";
+    internal const int NightModeStartHour = 23;
+    internal const int NightModeBrightness = 38;
+    internal const int EffectCycleIntervalMinutes = 12;
+    internal const int TransitionDuration = 25; // 2.5 seconds (WLED transition is in 100ms units)
+    internal const int ManualEditPollSeconds = 30;
+    internal const int OwnChangeGraceSeconds = 10;
 
     internal sealed record WledPreset(
         string Name,
@@ -34,17 +47,51 @@ public class KitchenCabinetWled
         int? Custom3 = null,
         bool? Option1 = null);
 
+    internal sealed record WledDevicePreset(int Id, string Name);
+
+    internal sealed record ActivePresetEntry(
+        string Name,
+        int? DevicePresetId = null,
+        WledPreset? FallbackPreset = null);
+
+    internal sealed record WledStateFingerprint(
+        bool IsOn,
+        int PresetId,
+        int Brightness,
+        int? EffectId,
+        int? PaletteId,
+        int? Speed,
+        int? Intensity,
+        int[]? PrimaryColor);
+
     private readonly ILogger<KitchenCabinetWled> _logger;
     private readonly IScheduler _scheduler;
-    private readonly Entities _entities;
+    private readonly InputBooleanEntity _nightMode;
+    private readonly InputBooleanEntity _playlist;
+    private readonly InputButtonEntity _nextPresetButton;
+    private readonly SelectEntity _presetSelect;
     private readonly HolidayCalendar _holidays;
     private readonly IPeriodTimeline _daylightPeriod;
     private readonly IPeriodTimeline _eveningPeriod;
     private readonly string _wledIp;
+    private readonly string? _tokenUserId;
     private readonly HttpClient _httpClient;
+    private readonly CompositeDisposable _subscriptions = new();
+    private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _wledIoLock = new(1, 1);
+    private readonly Lock _stateLock = new();
 
     private IDisposable? _effectCycleSubscription;
-    private int _currentEffectIndex;
+    private IDisposable? _watchdogSubscription;
+    private int _currentEffectIndex = -1;
+    private bool _initialized;
+    private bool _isEveningRotating;
+    private WledStateFingerprint? _lastFingerprint;
+    private string? _lastAppliedPresetName;
+    private DateTimeOffset? _lastAppliedAt;
+    private string? _lastOwnPlaylistTargetState;
+    private DateTimeOffset? _lastOwnPlaylistChangedAt;
+
     // Verified against live WLED 0.15.3 (250 RGB LEDs, 1D strip):
     // Effects: 102=Candle Multi, 67=Colorwaves, 107=Noise Pal, 80=Twinklefox,
     //          115=Blends, 110=Flow, 101=Pacifica
@@ -117,10 +164,6 @@ public class KitchenCabinetWled
             Colors: [[210, 18, 28], [255, 198, 95], [14, 118, 34]]),
     ];
 
-    private const int NightModeStartHour = 23;
-    private const int NightModeBrightness = 38;
-    private const int EffectCycleIntervalMinutes = 12;
-    private const int TransitionDuration = 25; // 2.5 seconds (WLED transition is in 100ms units)
     public KitchenCabinetWled(
         ILogger<KitchenCabinetWled> logger,
         IScheduler scheduler,
@@ -131,11 +174,15 @@ public class KitchenCabinetWled
     {
         _logger = logger;
         _scheduler = scheduler;
-        _entities = entities;
+        _nightMode = entities.InputBoolean.NightMode;
+        _playlist = entities.InputBoolean.KitchenCabinetsPlaylist;
+        _nextPresetButton = entities.InputButton.KitchenCabinetsNextPreset;
+        _presetSelect = entities.Select.KitchenCabinetsPreset;
         _holidays = holidays;
         _daylightPeriod = AstroPeriods.LocalDaytimes;
         _eveningPeriod = AstroInstants.LocalSunsets.To(TimeZoneInstants.DailyAt(hour: NightModeStartHour));
         _wledIp = configuration.GetValue<string>("Wled:KitchenCabinetsIp") ?? "192.168.1.94";
+        _tokenUserId = configuration.GetValue<string>("HomeAssistant:TokenUserId");
         _httpClient = httpClientFactory.CreateClient();
         _logger.LogInformation("KitchenCabinetWled: Initializing with WLED IP {Ip}", _wledIp);
 
@@ -143,15 +190,28 @@ public class KitchenCabinetWled
         ScheduleNightModeStart();
         SubscribeToNightModeChanges();
         SubscribeToHolidayChanges();
+        SubscribeToPlaylistControls();
+        SubscribeToPresetSelectChanges();
 
         var initialMode = DetermineStartupMode(
             isDaylight: IsCurrentlyDaylight(),
             isEvening: IsCurrentlyEvening(),
-            isNightModeOn: _entities.InputBoolean.NightMode.IsOn(),
+            isNightModeOn: _nightMode.IsOn(),
             localHour: _scheduler.Now.LocalDateTime.Hour);
 
         _logger.LogInformation("KitchenCabinetWled: Startup mode resolved to {Mode}", initialMode);
-        ApplyMode(initialMode);
+        ApplyMode(initialMode, isSunsetTransition: false);
+        _initialized = true;
+    }
+
+    public void Dispose()
+    {
+        StopEveningTimers();
+        _cts.Cancel();
+        _subscriptions.Dispose();
+        _cts.Dispose();
+        _wledIoLock.Dispose();
+        GC.SuppressFinalize(this);
     }
 
     private bool IsCurrentlyDaylight() =>
@@ -204,112 +264,6 @@ public class KitchenCabinetWled
         return isEvening ? LightMode.Evening : LightMode.Off;
     }
 
-    private void ApplyMode(LightMode mode)
-    {
-        switch (mode)
-        {
-            case LightMode.Evening:
-                StartEveningMode();
-                break;
-            case LightMode.Night:
-                StartNightMode();
-                break;
-            case LightMode.Off:
-                TurnOffLight();
-                break;
-        }
-    }
-
-    private void SubscribeToDaylightChanges()
-    {
-        _daylightPeriod.SubscribeStartEnd(
-            () =>
-            {
-                _logger.LogInformation("KitchenCabinetWled: Sunrise — turning off light for daylight hours");
-                TurnOffLight();
-            },
-            () =>
-            {
-                if (_entities.InputBoolean.NightMode.IsOn())
-                {
-                    _logger.LogInformation("KitchenCabinetWled: Sunset while night mode is on — starting night mode");
-                    StartNightMode();
-                }
-                else if (IsCurrentlyEvening())
-                {
-                    _logger.LogInformation("KitchenCabinetWled: Sunset — starting evening mode");
-                    StartEveningMode();
-                }
-                else
-                {
-                    _logger.LogInformation("KitchenCabinetWled: Sunset past evening window — starting night mode");
-                    StartNightMode();
-                }
-            },
-            _scheduler,
-            includeCurrentSample: false);
-    }
-
-    private void ScheduleNightModeStart()
-    {
-        _scheduler.ScheduleCron($"0 {NightModeStartHour} * * *", () =>
-        {
-            if (IsCurrentlyDaylight())
-            {
-                _logger.LogInformation("KitchenCabinetWled: Skipping scheduled night mode at {Hour}:00 during daylight", NightModeStartHour);
-                return;
-            }
-
-            _logger.LogInformation("KitchenCabinetWled: Night mode scheduled start at {Hour}:00", NightModeStartHour);
-            StartNightMode();
-        });
-    }
-
-    private void SubscribeToNightModeChanges()
-    {
-        _entities.InputBoolean.NightMode
-            .StateChanges()
-            .Subscribe(s =>
-            {
-                if (s.New?.State is not ("on" or "off"))
-                {
-                    return;
-                }
-
-                var isNightModeOn = s.New.State == "on";
-                var nextMode = DetermineModeForNightModeChange(
-                    isDaylight: IsCurrentlyDaylight(),
-                    isEvening: IsCurrentlyEvening(),
-                    isNightModeOn: isNightModeOn);
-
-                _logger.LogInformation("KitchenCabinetWled: Night mode turned {State} — switching to {Mode}", s.New.State, nextMode);
-                ApplyMode(nextMode);
-            });
-    }
-
-    private void SubscribeToHolidayChanges()
-    {
-        _holidays.Subscribe(
-            Holiday.Christmas,
-            onStart: () =>
-            {
-                _logger.LogInformation("KitchenCabinetWled: Christmas season started");
-                if (IsCurrentlyEvening() && _entities.InputBoolean.NightMode.IsOff())
-                {
-                    StartEveningMode();
-                }
-            },
-            onEnd: () =>
-            {
-                _logger.LogInformation("KitchenCabinetWled: Christmas season ended");
-                if (IsCurrentlyEvening() && _entities.InputBoolean.NightMode.IsOff())
-                {
-                    StartEveningMode();
-                }
-            },
-            _scheduler);
-    }
-
     internal WledPreset[] GetActiveEveningPresets() =>
         SelectEveningPresets(_holidays, _scheduler.Now.UtcDateTime);
 
@@ -318,45 +272,88 @@ public class KitchenCabinetWled
             ? ChristmasPresets
             : EveningPresets;
 
-    private void StartEveningMode()
+    internal static IReadOnlyList<WledDevicePreset> ParseTaggedPresets(JsonNode? presetsJson, string keyword)
     {
-        _effectCycleSubscription?.Dispose();
-        _effectCycleSubscription = null;
+        if (presetsJson is not JsonObject obj || string.IsNullOrWhiteSpace(keyword))
+        {
+            return [];
+        }
 
-        var initialPresets = GetActiveEveningPresets();
-        _currentEffectIndex = Random.Shared.Next(initialPresets.Length);
-        ApplyEveningEffect();
-
-        _effectCycleSubscription = _scheduler.Schedule(
-            TimeSpan.FromMinutes(EffectCycleIntervalMinutes),
-            repeat =>
+        var results = new List<WledDevicePreset>();
+        foreach (var (key, value) in obj)
+        {
+            if (!int.TryParse(key, out var id) || id <= 0)
             {
-                if (_entities.InputBoolean.NightMode.IsOn() || !IsCurrentlyEvening())
-                {
-                    _logger.LogDebug("KitchenCabinetWled: Stopping effect cycle - night mode on or outside evening hours");
-                    return;
-                }
+                continue;
+            }
 
-                var activePresets = GetActiveEveningPresets();
-                _currentEffectIndex = (_currentEffectIndex + 1) % activePresets.Length;
-                ApplyEveningEffect();
-                repeat(TimeSpan.FromMinutes(EffectCycleIntervalMinutes));
-            });
+            if (value is not JsonObject presetObj || presetObj.ContainsKey("playlist"))
+            {
+                continue;
+            }
 
-        var modeLabel = _holidays.IsActive(Holiday.Christmas, _scheduler.Now.UtcDateTime) ? "Christmas" : "Standard";
-        _logger.LogInformation("KitchenCabinetWled: Evening mode ({Mode}) started with effect cycling every {Min} minutes",
-            modeLabel, EffectCycleIntervalMinutes);
+            string? name = null;
+            if (presetObj["n"] is JsonValue nameValue && nameValue.TryGetValue<string>(out var rawName))
+            {
+                name = rawName;
+            }
+
+            if (string.IsNullOrWhiteSpace(name) || !name.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            results.Add(new WledDevicePreset(id, name));
+        }
+
+        results.Sort((a, b) => a.Id.CompareTo(b.Id));
+        return results;
     }
 
-    private void ApplyEveningEffect()
+    internal static IReadOnlyList<ActivePresetEntry> ResolveActivePresets(
+        HolidayCalendar holidays,
+        DateTime utcInstant,
+        JsonNode? presetsJson)
     {
-        var presets = GetActiveEveningPresets();
-        var preset = presets[_currentEffectIndex % presets.Length];
-        var isChristmas = ReferenceEquals(presets, ChristmasPresets);
-        _logger.LogInformation("KitchenCabinetWled: Applying {Season} preset: {Name} (fx={Fx}, pal={Pal})",
-            isChristmas ? "Christmas" : "evening", preset.Name, preset.EffectId, preset.PaletteId);
+        var holiday = holidays.GetActiveHoliday(utcInstant);
+        if (holiday?.WledPresetKeyword is { Length: > 0 } keyword)
+        {
+            var taggedHolidayPresets = ParseTaggedPresets(presetsJson, keyword);
+            if (taggedHolidayPresets.Count > 0)
+            {
+                return [.. taggedHolidayPresets.Select(p => new ActivePresetEntry(p.Name, DevicePresetId: p.Id))];
+            }
 
-        SendWledState(BuildPresetState(preset));
+            if (holiday.Holiday == Holiday.Christmas)
+            {
+                return [.. ChristmasPresets.Select(p => new ActivePresetEntry(p.Name, FallbackPreset: p))];
+            }
+        }
+
+        var taggedEveningPresets = ParseTaggedPresets(presetsJson, DefaultEveningTag);
+        if (taggedEveningPresets.Count > 0)
+        {
+            return [.. taggedEveningPresets.Select(p => new ActivePresetEntry(p.Name, DevicePresetId: p.Id))];
+        }
+
+        return [.. EveningPresets.Select(p => new ActivePresetEntry(p.Name, FallbackPreset: p))];
+    }
+
+    internal static JsonObject BuildNativePresetState(int presetId, int transitionDeciseconds = TransitionDuration) =>
+        new()
+        {
+            ["on"] = true,
+            ["ps"] = presetId,
+            ["tt"] = transitionDeciseconds,
+            ["v"] = true
+        };
+
+    internal static JsonObject BuildFallbackRequestState(WledPreset preset, int transitionDeciseconds = TransitionDuration)
+    {
+        var state = BuildPresetState(preset);
+        state["tt"] = transitionDeciseconds;
+        state["v"] = true;
+        return state;
     }
 
     internal static JsonObject BuildPresetState(WledPreset preset)
@@ -395,10 +392,746 @@ public class KitchenCabinetWled
         };
     }
 
-    private void StartNightMode()
+    internal static WledStateFingerprint? ParseStateFingerprint(JsonNode? stateJson)
     {
+        if (stateJson is not JsonObject root)
+        {
+            return null;
+        }
+
+        var obj = root["state"] as JsonObject ?? root;
+        if (!TryGetBool(obj["on"], out var isOn))
+        {
+            return null;
+        }
+
+        var ps = TryGetInt(obj["ps"], out var parsedPs) ? parsedPs : -1;
+        var bri = TryGetInt(obj["bri"], out var parsedBri) ? parsedBri : 0;
+
+        int? fx = null;
+        int? pal = null;
+        int? sx = null;
+        int? ix = null;
+        int[]? primaryColor = null;
+
+        if (obj["seg"] is JsonArray { Count: > 0 } segArray && segArray[0] is JsonObject seg0)
+        {
+            if (TryGetInt(seg0["fx"], out var fxVal)) fx = fxVal;
+            if (TryGetInt(seg0["pal"], out var palVal)) pal = palVal;
+            if (TryGetInt(seg0["sx"], out var sxVal)) sx = sxVal;
+            if (TryGetInt(seg0["ix"], out var ixVal)) ix = ixVal;
+
+            if (seg0["col"] is JsonArray { Count: > 0 } colArray
+                && colArray[0] is JsonArray { Count: >= 3 } rgb
+                && TryGetInt(rgb[0], out var r)
+                && TryGetInt(rgb[1], out var g)
+                && TryGetInt(rgb[2], out var b))
+            {
+                primaryColor = [r, g, b];
+            }
+        }
+
+        return new WledStateFingerprint(isOn, ps, bri, fx, pal, sx, ix, primaryColor);
+    }
+
+    internal static bool HasManualDivergence(WledStateFingerprint expected, WledStateFingerprint actual)
+    {
+        if (!actual.IsOn)
+        {
+            return true;
+        }
+
+        if (expected.PresetId > 0)
+        {
+            return actual.PresetId != expected.PresetId || actual.Brightness != expected.Brightness;
+        }
+
+        if (actual.Brightness != expected.Brightness
+            || actual.EffectId != expected.EffectId
+            || actual.PaletteId != expected.PaletteId
+            || actual.Speed != expected.Speed
+            || actual.Intensity != expected.Intensity)
+        {
+            return true;
+        }
+
+        if (expected.PrimaryColor is not null && actual.PrimaryColor is not null)
+        {
+            return !expected.PrimaryColor.SequenceEqual(actual.PrimaryColor);
+        }
+
+        return false;
+    }
+
+    private void ApplyMode(LightMode mode, bool isSunsetTransition)
+    {
+        switch (mode)
+        {
+            case LightMode.Evening:
+                if (isSunsetTransition && _playlist.IsOff())
+                {
+                    _logger.LogInformation("KitchenCabinetWled: Sunset — resetting playlist to on");
+                    RecordOwnPlaylistChange("on");
+                    _playlist.TurnOn();
+                }
+
+                if (_playlist.IsOff())
+                {
+                    _logger.LogInformation("KitchenCabinetWled: Evening mode active with playlist off — staying paused");
+                    StopEveningTimers();
+                    return;
+                }
+
+                RunGuardedAsync(() => StartEveningModeAsync(_cts.Token), "starting evening mode");
+                break;
+
+            case LightMode.Night:
+                StartNightMode();
+                break;
+
+            case LightMode.Off:
+                TurnOffLight();
+                break;
+        }
+    }
+
+    private void SubscribeToDaylightChanges()
+    {
+        _subscriptions.Add(_daylightPeriod.SubscribeStartEnd(
+            () =>
+            {
+                _logger.LogInformation("KitchenCabinetWled: Sunrise — turning off light for daylight hours");
+                TurnOffLight();
+            },
+            () =>
+            {
+                if (_nightMode.IsOn())
+                {
+                    _logger.LogInformation("KitchenCabinetWled: Sunset while night mode is on — starting night mode");
+                    StartNightMode();
+                }
+                else if (IsCurrentlyEvening())
+                {
+                    _logger.LogInformation("KitchenCabinetWled: Sunset — starting evening mode");
+                    ApplyMode(LightMode.Evening, isSunsetTransition: true);
+                }
+                else
+                {
+                    _logger.LogInformation("KitchenCabinetWled: Sunset past evening window — starting night mode");
+                    StartNightMode();
+                }
+            },
+            _scheduler,
+            includeCurrentSample: false));
+    }
+
+    private void ScheduleNightModeStart()
+    {
+        _subscriptions.Add(_scheduler.ScheduleCron($"0 {NightModeStartHour} * * *", () =>
+        {
+            if (IsCurrentlyDaylight())
+            {
+                _logger.LogInformation("KitchenCabinetWled: Skipping scheduled night mode at {Hour}:00 during daylight", NightModeStartHour);
+                return;
+            }
+
+            _logger.LogInformation("KitchenCabinetWled: Night mode scheduled start at {Hour}:00", NightModeStartHour);
+            StartNightMode();
+        }));
+    }
+
+    private void SubscribeToNightModeChanges()
+    {
+        _subscriptions.Add(_nightMode
+            .StateChanges()
+            .Subscribe(s =>
+            {
+                if (s.New?.State is not ("on" or "off"))
+                {
+                    return;
+                }
+
+                var isNightModeOn = s.New.State == "on";
+                var nextMode = DetermineModeForNightModeChange(
+                    isDaylight: IsCurrentlyDaylight(),
+                    isEvening: IsCurrentlyEvening(),
+                    isNightModeOn: isNightModeOn);
+
+                _logger.LogInformation("KitchenCabinetWled: Night mode turned {State} — switching to {Mode}", s.New.State, nextMode);
+                ApplyMode(nextMode, isSunsetTransition: false);
+            }));
+    }
+
+    private void SubscribeToHolidayChanges()
+    {
+        foreach (var holiday in _holidays.Holidays)
+        {
+            if (string.IsNullOrWhiteSpace(holiday.WledPresetKeyword))
+            {
+                continue;
+            }
+
+            var holidayName = holiday.Name;
+            _subscriptions.Add(_holidays.Subscribe(
+                holiday.Holiday,
+                onStart: () =>
+                {
+                    if (!_initialized) return;
+                    _logger.LogInformation("KitchenCabinetWled: {Holiday} season started", holidayName);
+                    if (IsCurrentlyEvening() && _nightMode.IsOff() && !_playlist.IsOff())
+                    {
+                        RunGuardedAsync(() => StartEveningModeAsync(_cts.Token), $"starting {holidayName} evening mode");
+                    }
+                },
+                onEnd: () =>
+                {
+                    if (!_initialized) return;
+                    _logger.LogInformation("KitchenCabinetWled: {Holiday} season ended", holidayName);
+                    if (IsCurrentlyEvening() && _nightMode.IsOff() && !_playlist.IsOff())
+                    {
+                        RunGuardedAsync(() => StartEveningModeAsync(_cts.Token), $"ending {holidayName} evening mode");
+                    }
+                },
+                _scheduler));
+        }
+    }
+
+    private void SubscribeToPlaylistControls()
+    {
+        _subscriptions.Add(_playlist
+            .StateChanges()
+            .Subscribe(s =>
+            {
+                if (s.New?.State is not ("on" or "off") || s.Old is null || s.Old.State == s.New.State)
+                {
+                    return;
+                }
+
+                if (s.New.State == "off")
+                {
+                    if (IsRecentOwnPlaylistChange("off", s.New.Context?.UserId))
+                    {
+                        return;
+                    }
+
+                    _logger.LogInformation("KitchenCabinetWled: Playlist turned off manually — holding current look");
+                    StopEveningTimers();
+                    return;
+                }
+
+                if (IsRecentOwnPlaylistChange("on", s.New.Context?.UserId))
+                {
+                    return;
+                }
+
+                if (!IsCurrentlyEvening() || _nightMode.IsOn())
+                {
+                    _logger.LogInformation("KitchenCabinetWled: Playlist enabled outside active evening window; will rotate at next evening");
+                    return;
+                }
+
+                _logger.LogInformation("KitchenCabinetWled: Playlist enabled — refreshing presets and resuming rotation");
+                RunGuardedAsync(() => ResumeEveningModeAsync(_cts.Token), "resuming evening rotation");
+            }));
+
+        _subscriptions.Add(_nextPresetButton
+            .StateChanges()
+            .Subscribe(s =>
+            {
+                if (s.Old is null
+                    || s.New?.State is not { Length: > 0 } newState
+                    || string.Equals(newState, s.Old.State, StringComparison.Ordinal)
+                    || newState.Equals("unavailable", StringComparison.OrdinalIgnoreCase)
+                    || newState.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                if (IsCurrentlyDaylight() || _nightMode.IsOn() || !IsCurrentlyEvening())
+                {
+                    _logger.LogInformation("KitchenCabinetWled: Ignoring Next Preset outside evening window");
+                    return;
+                }
+
+                _logger.LogInformation("KitchenCabinetWled: Next Preset requested");
+                RunGuardedAsync(() => AdvanceToNextPresetAsync(_cts.Token), "advancing to next preset");
+            }));
+    }
+
+    private void SubscribeToPresetSelectChanges()
+    {
+        _subscriptions.Add(_presetSelect
+            .StateChanges()
+            .Subscribe(s =>
+            {
+                if (s.Old is null || s.New?.State is not { Length: > 0 } newState)
+                {
+                    return;
+                }
+
+                if (newState.Equals("unavailable", StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                lock (_stateLock)
+                {
+                    if (!_isEveningRotating)
+                    {
+                        return;
+                    }
+                }
+
+                if (!IsCurrentlyEvening() || _nightMode.IsOn() || _playlist.IsOff())
+                {
+                    return;
+                }
+
+                if (!string.IsNullOrEmpty(_tokenUserId)
+                    && string.Equals(s.New.Context?.UserId, _tokenUserId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                if (IsWithinOwnApplyGrace(newState))
+                {
+                    return;
+                }
+
+                string? lastName;
+                lock (_stateLock)
+                {
+                    lastName = _lastAppliedPresetName;
+                }
+
+                if (string.Equals(newState, lastName, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                if (newState.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+                {
+                    RunGuardedAsync(() => VerifyManualChangeAsync(_cts.Token), "verifying external WLED state change");
+                    return;
+                }
+
+                AutoPauseForManualChange($"preset changed externally to '{newState}'");
+            }));
+    }
+
+    private async Task StartEveningModeAsync(CancellationToken ct)
+    {
+        await _wledIoLock.WaitAsync(ct);
+        try
+        {
+            if (_nightMode.IsOn() || !IsCurrentlyEvening() || _playlist.IsOff())
+            {
+                return;
+            }
+
+            var presetsJson = await GetWledJsonAsync("/presets.json", ct);
+            var presets = ResolveActivePresets(_holidays, _scheduler.Now.UtcDateTime, presetsJson);
+            if (presets.Count == 0)
+            {
+                return;
+            }
+
+            var initialIndex = Random.Shared.Next(presets.Count);
+            await ApplyEveningPresetInternalAsync(presets, initialIndex, ct);
+            ScheduleEveningTimers();
+
+            var label = _holidays.GetActiveHoliday(_scheduler.Now.UtcDateTime)?.Name ?? "Standard";
+            _logger.LogInformation(
+                "KitchenCabinetWled: Evening mode ({Mode}) started with {Count} presets cycling every {Min} minutes",
+                label, presets.Count, EffectCycleIntervalMinutes);
+        }
+        finally
+        {
+            _wledIoLock.Release();
+        }
+    }
+
+    private async Task ResumeEveningModeAsync(CancellationToken ct)
+    {
+        await _wledIoLock.WaitAsync(ct);
+        try
+        {
+            if (_nightMode.IsOn() || !IsCurrentlyEvening() || _playlist.IsOff())
+            {
+                return;
+            }
+
+            var presetsJson = await GetWledJsonAsync("/presets.json", ct);
+            var presets = ResolveActivePresets(_holidays, _scheduler.Now.UtcDateTime, presetsJson);
+            if (presets.Count == 0)
+            {
+                return;
+            }
+
+            var liveState = ParseStateFingerprint(await GetWledJsonAsync("/json/state", ct));
+            if (liveState is { IsOn: true, PresetId: > 0 })
+            {
+                for (var i = 0; i < presets.Count; i++)
+                {
+                    if (presets[i].DevicePresetId == liveState.PresetId)
+                    {
+                        lock (_stateLock)
+                        {
+                            _currentEffectIndex = i;
+                            _lastFingerprint = liveState;
+                            _lastAppliedPresetName = presets[i].Name;
+                            _lastAppliedAt = _scheduler.Now;
+                        }
+
+                        ScheduleEveningTimers();
+                        _logger.LogInformation(
+                            "KitchenCabinetWled: Resumed rotation keeping active preset '{Name}' (ps={Id})",
+                            presets[i].Name, liveState.PresetId);
+                        return;
+                    }
+                }
+            }
+
+            var nextIndex = PickNextIndex(presets, _currentEffectIndex, liveState?.PresetId);
+            await ApplyEveningPresetInternalAsync(presets, nextIndex, ct);
+            ScheduleEveningTimers();
+        }
+        finally
+        {
+            _wledIoLock.Release();
+        }
+    }
+
+    private async Task AdvanceToNextPresetAsync(CancellationToken ct)
+    {
+        await _wledIoLock.WaitAsync(ct);
+        try
+        {
+            if (_nightMode.IsOn() || IsCurrentlyDaylight() || !IsCurrentlyEvening())
+            {
+                return;
+            }
+
+            var presetsJson = await GetWledJsonAsync("/presets.json", ct);
+            var presets = ResolveActivePresets(_holidays, _scheduler.Now.UtcDateTime, presetsJson);
+            if (presets.Count == 0)
+            {
+                return;
+            }
+
+            int? currentPresetId;
+            int currentIndex;
+            lock (_stateLock)
+            {
+                currentPresetId = _lastFingerprint?.PresetId;
+                currentIndex = _currentEffectIndex;
+            }
+
+            var nextIndex = PickNextIndex(presets, currentIndex, currentPresetId);
+            await ApplyEveningPresetInternalAsync(presets, nextIndex, ct);
+
+            if (!_playlist.IsOff())
+            {
+                ScheduleEveningTimers();
+            }
+        }
+        finally
+        {
+            _wledIoLock.Release();
+        }
+    }
+
+    private async Task CycleTickAsync(CancellationToken ct)
+    {
+        await _wledIoLock.WaitAsync(ct);
+        try
+        {
+            if (_nightMode.IsOn() || !IsCurrentlyEvening() || _playlist.IsOff())
+            {
+                StopEveningTimers();
+                return;
+            }
+
+            if (await CheckForManualDivergenceInternalAsync(ct))
+            {
+                return;
+            }
+
+            var presetsJson = await GetWledJsonAsync("/presets.json", ct);
+            var presets = ResolveActivePresets(_holidays, _scheduler.Now.UtcDateTime, presetsJson);
+            if (presets.Count == 0)
+            {
+                return;
+            }
+
+            int? currentPresetId;
+            int currentIndex;
+            lock (_stateLock)
+            {
+                currentPresetId = _lastFingerprint?.PresetId;
+                currentIndex = _currentEffectIndex;
+            }
+
+            var nextIndex = PickNextIndex(presets, currentIndex, currentPresetId);
+            await ApplyEveningPresetInternalAsync(presets, nextIndex, ct);
+        }
+        finally
+        {
+            _wledIoLock.Release();
+        }
+    }
+
+    private async Task VerifyManualChangeAsync(CancellationToken ct)
+    {
+        await _wledIoLock.WaitAsync(ct);
+        try
+        {
+            await CheckForManualDivergenceInternalAsync(ct);
+        }
+        finally
+        {
+            _wledIoLock.Release();
+        }
+    }
+
+    private async Task<bool> CheckForManualDivergenceInternalAsync(CancellationToken ct)
+    {
+        WledStateFingerprint? expected;
+        lock (_stateLock)
+        {
+            if (!_isEveningRotating || _lastFingerprint is null)
+            {
+                return false;
+            }
+
+            if (_lastAppliedAt is not null
+                && (_scheduler.Now - _lastAppliedAt.Value) < TimeSpan.FromSeconds(OwnChangeGraceSeconds))
+            {
+                return false;
+            }
+
+            expected = _lastFingerprint;
+        }
+
+        if (_nightMode.IsOn() || !IsCurrentlyEvening() || _playlist.IsOff())
+        {
+            return false;
+        }
+
+        var actual = ParseStateFingerprint(await GetWledJsonAsync("/json/state", ct));
+        if (actual is null)
+        {
+            return false;
+        }
+
+        if (!HasManualDivergence(expected, actual))
+        {
+            return false;
+        }
+
+        AutoPauseForManualChange(
+            $"WLED state changed manually (on={actual.IsOn}, ps={expected.PresetId}->{actual.PresetId}, bri={expected.Brightness}->{actual.Brightness})");
+        return true;
+    }
+
+    private async Task ApplyEveningPresetInternalAsync(
+        IReadOnlyList<ActivePresetEntry> presets,
+        int index,
+        CancellationToken ct)
+    {
+        var entry = presets[index % presets.Count];
+        JsonObject payload;
+        WledStateFingerprint fallbackFingerprint;
+
+        if (entry.DevicePresetId is int presetId)
+        {
+            _logger.LogInformation("KitchenCabinetWled: Applying native preset '{Name}' (ps={Id})", entry.Name, presetId);
+            payload = BuildNativePresetState(presetId, TransitionDuration);
+            fallbackFingerprint = new WledStateFingerprint(true, presetId, FullBrightness, null, null, null, null, null);
+        }
+        else if (entry.FallbackPreset is not null)
+        {
+            _logger.LogInformation(
+                "KitchenCabinetWled: Applying fallback preset '{Name}' (fx={Fx}, pal={Pal})",
+                entry.Name, entry.FallbackPreset.EffectId, entry.FallbackPreset.PaletteId);
+            payload = BuildFallbackRequestState(entry.FallbackPreset, TransitionDuration);
+            fallbackFingerprint = new WledStateFingerprint(
+                IsOn: true,
+                PresetId: -1,
+                Brightness: entry.FallbackPreset.Brightness,
+                EffectId: entry.FallbackPreset.EffectId,
+                PaletteId: entry.FallbackPreset.PaletteId,
+                Speed: entry.FallbackPreset.Speed,
+                Intensity: entry.FallbackPreset.Intensity,
+                PrimaryColor: entry.FallbackPreset.Colors is { Length: > 0 } c ? c[0] : null);
+        }
+        else
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            _currentEffectIndex = index % presets.Count;
+            _lastAppliedPresetName = entry.Name;
+            _lastAppliedAt = _scheduler.Now;
+            _lastFingerprint = fallbackFingerprint;
+        }
+
+        var responseJson = await PostWledStateAsync(payload, ct);
+        var responseFingerprint = ParseStateFingerprint(responseJson);
+        if (responseFingerprint is not null)
+        {
+            var resolvedFingerprint = entry.DevicePresetId is int expectedId && responseFingerprint.PresetId <= 0
+                ? responseFingerprint with { PresetId = expectedId }
+                : responseFingerprint;
+
+            lock (_stateLock)
+            {
+                _lastFingerprint = resolvedFingerprint;
+            }
+        }
+    }
+
+    private int PickNextIndex(IReadOnlyList<ActivePresetEntry> presets, int currentIndex, int? currentPresetId)
+    {
+        if (presets.Count <= 1)
+        {
+            return 0;
+        }
+
+        var nextIndex = currentIndex < 0
+            ? Random.Shared.Next(presets.Count)
+            : (currentIndex + 1) % presets.Count;
+
+        if (currentPresetId is > 0 && presets[nextIndex].DevicePresetId == currentPresetId)
+        {
+            nextIndex = (nextIndex + 1) % presets.Count;
+        }
+
+        return nextIndex;
+    }
+
+    private void ScheduleEveningTimers()
+    {
+        StopEveningTimers();
+
+        lock (_stateLock)
+        {
+            _isEveningRotating = true;
+        }
+
+        _effectCycleSubscription = _scheduler.Schedule(
+            TimeSpan.FromMinutes(EffectCycleIntervalMinutes),
+            repeat =>
+            {
+                if (_nightMode.IsOn() || !IsCurrentlyEvening() || _playlist.IsOff())
+                {
+                    _logger.LogDebug("KitchenCabinetWled: Stopping effect cycle — night mode on, playlist off, or outside evening hours");
+                    StopEveningTimers();
+                    return;
+                }
+
+                RunGuardedAsync(() => CycleTickAsync(_cts.Token), "cycling evening preset");
+                repeat(TimeSpan.FromMinutes(EffectCycleIntervalMinutes));
+            });
+
+        _watchdogSubscription = _scheduler.Schedule(
+            TimeSpan.FromSeconds(ManualEditPollSeconds),
+            repeat =>
+            {
+                if (_nightMode.IsOn() || !IsCurrentlyEvening() || _playlist.IsOff())
+                {
+                    StopEveningTimers();
+                    return;
+                }
+
+                RunGuardedAsync(() => VerifyManualChangeAsync(_cts.Token), "polling WLED for manual edits");
+                repeat(TimeSpan.FromSeconds(ManualEditPollSeconds));
+            });
+    }
+
+    private void StopEveningTimers()
+    {
+        lock (_stateLock)
+        {
+            _isEveningRotating = false;
+        }
+
         _effectCycleSubscription?.Dispose();
         _effectCycleSubscription = null;
+        _watchdogSubscription?.Dispose();
+        _watchdogSubscription = null;
+    }
+
+    private void AutoPauseForManualChange(string reason)
+    {
+        lock (_stateLock)
+        {
+            if (!_isEveningRotating)
+            {
+                return;
+            }
+        }
+
+        _logger.LogInformation("KitchenCabinetWled: Auto-pausing rotation ({Reason})", reason);
+        StopEveningTimers();
+
+        if (!_playlist.IsOff())
+        {
+            RecordOwnPlaylistChange("off");
+            _playlist.TurnOff();
+        }
+    }
+
+    private void RecordOwnPlaylistChange(string targetState)
+    {
+        lock (_stateLock)
+        {
+            _lastOwnPlaylistTargetState = targetState;
+            _lastOwnPlaylistChangedAt = _scheduler.Now;
+        }
+    }
+
+    private bool IsRecentOwnPlaylistChange(string state, string? userId)
+    {
+        if (!string.IsNullOrEmpty(_tokenUserId)
+            && string.Equals(userId, _tokenUserId, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        lock (_stateLock)
+        {
+            return string.Equals(_lastOwnPlaylistTargetState, state, StringComparison.Ordinal)
+                && _lastOwnPlaylistChangedAt is not null
+                && (_scheduler.Now - _lastOwnPlaylistChangedAt.Value) <= TimeSpan.FromSeconds(OwnChangeGraceSeconds);
+        }
+    }
+
+    private bool IsWithinOwnApplyGrace(string newState)
+    {
+        lock (_stateLock)
+        {
+            if (_lastAppliedAt is null
+                || (_scheduler.Now - _lastAppliedAt.Value) > TimeSpan.FromSeconds(OwnChangeGraceSeconds))
+            {
+                return false;
+            }
+
+            return string.Equals(newState, _lastAppliedPresetName, StringComparison.Ordinal)
+                || newState.Equals("unknown", StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private void StartNightMode()
+    {
+        StopEveningTimers();
+        lock (_stateLock)
+        {
+            _lastFingerprint = null;
+            _lastAppliedPresetName = null;
+        }
 
         _logger.LogInformation("KitchenCabinetWled: Starting night mode - 15% brightness, warm white");
 
@@ -422,13 +1155,17 @@ public class KitchenCabinetWled
             }
         };
 
-        SendWledState(state);
+        RunGuardedAsync(() => SendSerializedStateAsync(state, _cts.Token), "starting night mode");
     }
 
     private void TurnOffLight()
     {
-        _effectCycleSubscription?.Dispose();
-        _effectCycleSubscription = null;
+        StopEveningTimers();
+        lock (_stateLock)
+        {
+            _lastFingerprint = null;
+            _lastAppliedPresetName = null;
+        }
 
         _logger.LogInformation("KitchenCabinetWled: Turning off light");
 
@@ -438,25 +1175,110 @@ public class KitchenCabinetWled
             ["transition"] = TransitionDuration
         };
 
-        SendWledState(state);
+        RunGuardedAsync(() => SendSerializedStateAsync(state, _cts.Token), "turning off light");
     }
 
-    private async void SendWledState(JsonNode state)
+    private async Task SendSerializedStateAsync(JsonNode state, CancellationToken ct)
+    {
+        await _wledIoLock.WaitAsync(ct);
+        try
+        {
+            await PostWledStateAsync(state, ct);
+        }
+        finally
+        {
+            _wledIoLock.Release();
+        }
+    }
+
+    private async Task<JsonNode?> PostWledStateAsync(JsonNode state, CancellationToken ct)
     {
         try
         {
             var json = state.ToJsonString();
-            var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
-            var response = await _httpClient.PostAsync($"http://{_wledIp}/json/state", content);
+            using var content = new StringContent(json, Encoding.UTF8, "application/json");
+            using var response = await _httpClient.PostAsync($"http://{_wledIp}/json/state", content, ct);
 
             if (!response.IsSuccessStatusCode)
             {
-                _logger.LogWarning("KitchenCabinetWled: WLED API returned {Status}", response.StatusCode);
+                _logger.LogWarning("KitchenCabinetWled: WLED POST /json/state returned {Status}", response.StatusCode);
+                return null;
             }
+
+            var body = await response.Content.ReadAsStringAsync(ct);
+            return string.IsNullOrWhiteSpace(body) ? null : JsonNode.Parse(body);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return null;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "KitchenCabinetWled: Failed to send WLED state");
+            return null;
         }
+    }
+
+    private async Task<JsonNode?> GetWledJsonAsync(string path, CancellationToken ct)
+    {
+        try
+        {
+            using var response = await _httpClient.GetAsync($"http://{_wledIp}{path}", ct);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("KitchenCabinetWled: WLED GET {Path} returned {Status}", path, response.StatusCode);
+                return null;
+            }
+
+            var body = await response.Content.ReadAsStringAsync(ct);
+            return string.IsNullOrWhiteSpace(body) ? null : JsonNode.Parse(body);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "KitchenCabinetWled: Failed to fetch {Path} from WLED", path);
+            return null;
+        }
+    }
+
+    private async void RunGuardedAsync(Func<Task> action, string operation)
+    {
+        try
+        {
+            await action();
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+            // App shutting down
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "KitchenCabinetWled: Unexpected error while {Operation}", operation);
+        }
+    }
+
+    private static bool TryGetInt(JsonNode? node, out int value)
+    {
+        if (node is JsonValue jv && jv.TryGetValue<int>(out value))
+        {
+            return true;
+        }
+
+        value = 0;
+        return false;
+    }
+
+    private static bool TryGetBool(JsonNode? node, out bool value)
+    {
+        if (node is JsonValue jv && jv.TryGetValue<bool>(out value))
+        {
+            return true;
+        }
+
+        value = false;
+        return false;
     }
 }
