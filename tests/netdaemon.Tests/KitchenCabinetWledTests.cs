@@ -343,6 +343,7 @@ public class KitchenCabinetWledTests
         public KitchenCabinetWled CreateApp()
         {
             var entities = new Entities(_ha);
+            var nightMode = new NightMode(NullLogger<NightMode>.Instance, entities);
             var config = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>
                 {
@@ -355,6 +356,7 @@ public class KitchenCabinetWledTests
                 NullLogger<KitchenCabinetWled>.Instance,
                 _scheduler,
                 entities,
+                nightMode,
                 new FakeHttpClientFactory(Wled),
                 config,
                 new HolidayCalendar());
