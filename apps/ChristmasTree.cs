@@ -1,64 +1,239 @@
-using System.Linq;
 using System.Collections.Generic;
+using System.Linq;
+using System.Reactive.Disposables;
+using System.Threading;
 using NetDaemon.Extensions.Scheduler;
 
 namespace HomeAssistantApps;
 
-/*[NetDaemonApp]
-public class ChristmasTree
+[NetDaemonApp]
+public class ChristmasTree : IDisposable
 {
-    public ChristmasTree(Entities entities, IScheduler scheduler, IConfiguration configuration)
-    {
-        var effectIdx = 0;
-        var tree = entities.Light.ChristmasTree;
-        var topper = entities.Switch.MorganTabletSmartPlug; //To-do: change entity name in HA
-        var playlist = entities.InputBoolean.ChristmasTreePlaylist;
-        var tokenUserId = configuration.GetValue<string>("HomeAssistant:TokenUserId");
-        List<string> effects = tree.Attributes?.EffectList?.OrderBy(_ => Random.Shared.NextDouble()).ToList() ?? [];
-        scheduler.ScheduleCron("0 0 * * *", () =>
-        {
-            effectIdx = 0;
-            // randomize the effects list
-            effects = [.. effects.OrderBy(_ => Random.Shared.NextDouble())];
-        });
+    internal static readonly TimeSpan RotationInterval = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan OwnEffectEchoWindow = TimeSpan.FromSeconds(60);
 
-        scheduler.RunEvery(TimeSpan.FromMinutes(10), DateTimeOffset.UtcNow, () =>
+    private readonly ILogger<ChristmasTree> _logger;
+    private readonly IScheduler _scheduler;
+    private readonly LightEntity _tree;
+    private readonly SwitchEntity _topper;
+    private readonly InputBooleanEntity _playlist;
+    private readonly SelectEntity _mode;
+    private readonly string? _tokenUserId;
+    private readonly CompositeDisposable _subscriptions = new();
+    private readonly Lock _lock = new();
+
+    private List<string> _effects = [];
+    private int _effectIdx = -1;
+    private string? _lastRequestedEffect;
+    private DateTimeOffset? _lastRequestedAt;
+
+    public ChristmasTree(
+        ILogger<ChristmasTree> logger,
+        Entities entities,
+        IScheduler scheduler,
+        IConfiguration configuration)
+    {
+        _logger = logger;
+        _scheduler = scheduler;
+        _tree = entities.Light.ChristmasTree;
+        _topper = entities.Switch.TreeTopper;
+        _playlist = entities.InputBoolean.ChristmasTreePlaylist;
+        _mode = entities.Select.Twinkly49bf39Mode;
+        _tokenUserId = configuration.GetValue<string>("HomeAssistant:TokenUserId");
+
+        if (_tree.Attributes?.EffectList is { Count: > 0 } initialEffects)
         {
-            if (tree.State != "on" || playlist.State != "on" || effects.Count == 0)
+            _effects = ShuffleEffects(initialEffects);
+        }
+
+        _subscriptions.Add(_scheduler.ScheduleCron("0 0 * * *", ReshuffleEffects));
+
+        _subscriptions.Add(_scheduler.RunEvery(
+            RotationInterval,
+            _scheduler.Now + RotationInterval,
+            RotateEffect));
+
+        // Sync topper switch with tree power state independently of effect attribute changes
+        _subscriptions.Add(_tree
+            .StateChanges()
+            .Subscribe(OnTreePowerStateChanged));
+
+        // Track effect list updates and detect manual effect changes while the tree stays on
+        _subscriptions.Add(_tree
+            .StateAllChanges()
+            .Subscribe(OnTreeStateAllChanged));
+
+        // Pause NetDaemon playlist if user switches Twinkly out of movie mode (e.g., to solid color or native playlist)
+        _subscriptions.Add(_mode
+            .StateChanges()
+            .Subscribe(OnTwinklyModeChanged));
+
+        _logger.LogInformation(
+            "ChristmasTree: Ready (state={State}, playlist={Playlist}, mode={Mode}, effects={EffectCount})",
+            _tree.State, _playlist.State, _mode.State, _effects.Count);
+    }
+
+    public void Dispose()
+    {
+        _subscriptions.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
+    private void ReshuffleEffects()
+    {
+        lock (_lock)
+        {
+            if (_effects.Count == 0)
                 return;
 
-            effectIdx = (effectIdx + 1) % effects.Count;
-            tree.TurnOn(effect: effects[effectIdx]);
-        });
+            _effects = ShuffleEffects(_effects);
+            _effectIdx = -1;
+        }
 
-        tree.StateAllChanges()
-            .Subscribe(e =>
-            {
-                var newSet = new HashSet<string>(e.New?.Attributes?.EffectList ?? Enumerable.Empty<string>());
-                var oldSet = new HashSet<string>(e.Old?.Attributes?.EffectList ?? Enumerable.Empty<string>());
-                if (!newSet.SetEquals(oldSet))
-                {
-                    // Effect list has changed, re-randomize
-                    effects = newSet.OrderBy(_ => Guid.NewGuid()).ToList() ?? [];
-                    effectIdx = 0;
-                }
-
-                else if (!string.IsNullOrEmpty(tokenUserId) && e.New?.Context?.UserId != tokenUserId && e.New?.Attributes?.Effect != e.Old?.Attributes?.Effect)
-                {
-                    // User changed effect manually, turn off playlist
-                    playlist.TurnOff();
-                }
-
-                // Sync topper with tree
-                else if (e.New?.State == "on" && e.Old?.State == "off")
-                {
-                    topper.TurnOn();
-                }
-
-                else if (e.New?.State == "off" && e.Old?.State == "on")
-                {
-                    topper.TurnOff();
-                }
-            });
+        _logger.LogDebug("ChristmasTree: Reshuffled {EffectCount} effects at midnight", _effects.Count);
     }
-}*/
+
+    private void RotateEffect()
+    {
+        if (_tree.State != "on" || _playlist.State != "on")
+            return;
+
+        string nextEffect;
+        lock (_lock)
+        {
+            if (_effects.Count == 0 && _tree.Attributes?.EffectList is { Count: > 0 } availableEffects)
+            {
+                _effects = ShuffleEffects(availableEffects);
+                _effectIdx = -1;
+            }
+
+            if (_effects.Count == 0)
+                return;
+
+            _effectIdx = (_effectIdx + 1) % _effects.Count;
+
+            if (_effects.Count > 1 && string.Equals(_effects[_effectIdx], _tree.Attributes?.Effect, StringComparison.Ordinal))
+            {
+                _effectIdx = (_effectIdx + 1) % _effects.Count;
+            }
+
+            nextEffect = _effects[_effectIdx];
+            _lastRequestedEffect = nextEffect;
+            _lastRequestedAt = _scheduler.Now;
+        }
+
+        _logger.LogDebug("ChristmasTree: Rotating effect to {Effect}", nextEffect);
+        _tree.TurnOn(effect: nextEffect);
+    }
+
+    private void OnTreePowerStateChanged(StateChange<LightEntity, EntityState<LightAttributes>> change)
+    {
+        if (change.New?.State == "on")
+        {
+            _logger.LogInformation("ChristmasTree: Tree turned on; turning on topper");
+            _topper.TurnOn();
+        }
+        else if (change.New?.State == "off")
+        {
+            _logger.LogInformation("ChristmasTree: Tree turned off; turning off topper");
+            _topper.TurnOff();
+        }
+    }
+
+    private void OnTreeStateAllChanged(StateChange<LightEntity, EntityState<LightAttributes>> change)
+    {
+        if (change.New?.Attributes?.EffectList is { Count: > 0 } newEffectList)
+        {
+            var newSet = new HashSet<string>(newEffectList, StringComparer.Ordinal);
+            var listUpdated = false;
+            var wasEmpty = false;
+
+            lock (_lock)
+            {
+                wasEmpty = _effects.Count == 0;
+                if (_effects.Count != newSet.Count || !newSet.SetEquals(_effects))
+                {
+                    _effects = ShuffleEffects(newSet);
+                    _effectIdx = -1;
+                    listUpdated = true;
+                }
+            }
+
+            if (listUpdated)
+            {
+                _logger.LogInformation("ChristmasTree: Effect list updated ({EffectCount} effects); reshuffled", newSet.Count);
+                if (wasEmpty)
+                    return;
+            }
+        }
+
+        // Only treat effect changes as manual overrides when the tree remained on
+        if (change.Old?.State != "on" || change.New?.State != "on")
+            return;
+
+        if (_playlist.State != "on" || string.IsNullOrEmpty(_tokenUserId))
+            return;
+
+        var oldEffect = change.Old?.Attributes?.Effect;
+        var newEffect = change.New?.Attributes?.Effect;
+        if (string.Equals(newEffect, oldEffect, StringComparison.Ordinal))
+            return;
+
+        var userId = change.New?.Context?.UserId;
+        if (string.Equals(userId, _tokenUserId, StringComparison.Ordinal))
+            return;
+
+        if (userId is null && IsRecentOwnEffectEcho(newEffect))
+            return;
+
+        _logger.LogInformation(
+            "ChristmasTree: Effect changed manually from {OldEffect} to {NewEffect}; turning off playlist",
+            oldEffect, newEffect);
+        _playlist.TurnOff();
+    }
+
+    private void OnTwinklyModeChanged(StateChange<SelectEntity, EntityState<SelectAttributes>> change)
+    {
+        if (_tree.State != "on" || _playlist.State != "on" || string.IsNullOrEmpty(_tokenUserId))
+            return;
+
+        if (!string.Equals(change.Old?.State, "movie", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        var newMode = change.New?.State;
+        if (string.IsNullOrWhiteSpace(newMode)
+            || newMode.Equals("movie", StringComparison.OrdinalIgnoreCase)
+            || newMode.Equals("off", StringComparison.OrdinalIgnoreCase)
+            || newMode.Equals("unavailable", StringComparison.OrdinalIgnoreCase)
+            || newMode.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (string.Equals(change.New?.Context?.UserId, _tokenUserId, StringComparison.Ordinal))
+            return;
+
+        _logger.LogInformation(
+            "ChristmasTree: Twinkly mode changed manually from {OldMode} to {NewMode}; turning off playlist",
+            change.Old?.State, newMode);
+        _playlist.TurnOff();
+    }
+
+    private bool IsRecentOwnEffectEcho(string? effect)
+    {
+        lock (_lock)
+        {
+            return effect is not null
+                && string.Equals(effect, _lastRequestedEffect, StringComparison.Ordinal)
+                && _lastRequestedAt is not null
+                && (_scheduler.Now - _lastRequestedAt.Value) <= OwnEffectEchoWindow;
+        }
+    }
+
+    private static List<string> ShuffleEffects(IEnumerable<string> effects)
+    {
+        var list = effects.Distinct(StringComparer.Ordinal).ToArray();
+        Random.Shared.Shuffle(list);
+        return [.. list];
+    }
+}
