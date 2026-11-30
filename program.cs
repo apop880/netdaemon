@@ -32,6 +32,7 @@ try
                 .AddSingleton<Telegram>()
                 .AddTransient<Notify>()
                 .AddScoped<HomeMode>()
+                .AddScoped<NightMode>()
                 .AddSingleton<Server>()
                 .AddTransient<Unifi>()
                 .AddTransient<Proxmox>()

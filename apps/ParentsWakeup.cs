@@ -1,21 +1,31 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Reactive.Disposables;
 using NetDaemon.Extensions.Scheduler;
 
 namespace HomeAssistantApps;
 
 [NetDaemonApp]
-public class ParentsWakeup
+public class ParentsWakeup : IDisposable
 {
-    public ParentsWakeup(ILogger<ParentsWakeup> logger, IScheduler scheduler, Entities entities)
+    private readonly CompositeDisposable _subscriptions = new();
+    private readonly List<ParentsWakeupConfig> _config;
+
+    public ParentsWakeup(
+        ILogger<ParentsWakeup> logger,
+        IScheduler scheduler,
+        Entities entities,
+        NightMode nightMode)
     {
-        var config = new List<ParentsWakeupConfig>
-        {
-            new() {
+        _config =
+        [
+            new()
+            {
                 AlarmSensor = entities.Sensor.Pixel8ProNextAlarm,
                 BooleanLightPairs = [(entities.InputBoolean.JulieBed, entities.Light.JulieLamp)]
             },
-            new() {
+            new()
+            {
                 AlarmSensor = entities.Sensor.Cph2655NextAlarm,
                 BooleanLightPairs =
                 [
@@ -23,10 +33,11 @@ public class ParentsWakeup
                     (entities.InputBoolean.AlexBasement, entities.Light.GuestBedroomLights)
                 ]
             }
-        };
-        foreach (var cfg in config)
+        ];
+
+        foreach (var cfg in _config)
         {
-            cfg.AlarmSensor.StateChangesWithCurrent()
+            _subscriptions.Add(cfg.AlarmSensor.StateChangesWithCurrent()
                 .Where(s => !string.IsNullOrWhiteSpace(s.New?.State) && s.New.State != "unavailable" && s.New.State != "unknown")
                 .Subscribe(s =>
                 {
@@ -39,11 +50,14 @@ public class ParentsWakeup
                             logger.LogInformation("Executing {Name}'s wakeup routine", cfg.AlarmSensor.EntityId);
 
                             // Condition: Before 9:00 AM
-                            if (scheduler.Now.LocalDateTime.Hour >= 9)
+                            if (scheduler.Now.LocalDateTime.Hour >= NightMode.WakeupCutoffHour)
                             {
-                                logger.LogInformation("Skipping {Name}'s wakeup: It is past 9:00 AM", cfg.AlarmSensor.EntityId);
+                                logger.LogInformation(
+                                    "Skipping {Name}'s wakeup: It is past {Hour}:00 AM",
+                                    cfg.AlarmSensor.EntityId,
+                                    NightMode.WakeupCutoffHour);
                                 return;
-                            }                       
+                            }
 
                             logger.LogInformation("Turning on {Name}'s lamp and turning off bedtime mode", cfg.AlarmSensor.EntityId);
                             foreach (var (bed, light) in cfg.BooleanLightPairs.Where(pair => pair.Item1.State == "on"))
@@ -51,21 +65,38 @@ public class ParentsWakeup
                                 light?.TurnOn();
                                 bed.TurnOff();
                             }
-                            entities.InputBoolean.NightMode.TurnOff();
+
+                            nightMode.TurnOff($"{cfg.AlarmSensor.EntityId} wakeup alarm");
                         });
                     }
-                });
-            
-            scheduler.ScheduleCron("0 10 * * *", () =>
-            {
-                foreach (var (bed, _) in cfg.BooleanLightPairs.Where(pair => pair.Item1.State == "on"))
-                {
-                    logger.LogInformation("Fail-safe: Turning off {Bed} at 10:00 AM", bed.EntityId);
-                    bed.TurnOff();
-                }
-                entities.InputBoolean.NightMode.TurnOff();
-            });
+                }));
         }
+
+        // Fail-safe: clear any lingering parent bed booleans at 10:00 AM
+        // (NightModeManager handles the 10:00 AM fail-safe for InputBoolean.NightMode itself)
+        _subscriptions.Add(scheduler.ScheduleCron($"0 {NightMode.FailsafeEndHour} * * *", () =>
+        {
+            foreach (var (bed, _) in _config.SelectMany(cfg => cfg.BooleanLightPairs).Where(pair => pair.Item1.State == "on"))
+            {
+                logger.LogInformation(
+                    "Fail-safe: Turning off {Bed} at {Hour}:00 AM",
+                    bed.EntityId,
+                    NightMode.FailsafeEndHour);
+                bed.TurnOff();
+            }
+        }));
+    }
+
+    public void Dispose()
+    {
+        foreach (var cfg in _config)
+        {
+            cfg.Timer?.Dispose();
+            cfg.Timer = null;
+        }
+
+        _subscriptions.Dispose();
+        GC.SuppressFinalize(this);
     }
 }
 

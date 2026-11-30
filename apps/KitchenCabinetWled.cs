@@ -1,6 +1,6 @@
 using System.Net.Http;
+using System.Reactive.Disposables;
 using System.Text.Json.Nodes;
-using NetDaemon.Extensions.Scheduler;
 using Occurify;
 using Occurify.Astro;
 using Occurify.Extensions;
@@ -10,7 +10,7 @@ using Occurify.TimeZones;
 namespace HomeAssistantApps;
 
 [NetDaemonApp]
-public class KitchenCabinetWled
+public class KitchenCabinetWled : IDisposable
 {
     public enum LightMode
     {
@@ -36,14 +36,16 @@ public class KitchenCabinetWled
 
     private readonly ILogger<KitchenCabinetWled> _logger;
     private readonly IScheduler _scheduler;
-    private readonly Entities _entities;
+    private readonly NightMode _nightMode;
     private readonly HolidayCalendar _holidays;
     private readonly IPeriodTimeline _daylightPeriod;
     private readonly IPeriodTimeline _eveningPeriod;
     private readonly string _wledIp;
     private readonly HttpClient _httpClient;
+    private readonly CompositeDisposable _subscriptions = new();
 
     private IDisposable? _effectCycleSubscription;
+    private IDisposable? _eveningEndGraceSubscription;
     private int _currentEffectIndex;
     // Verified against live WLED 0.15.3 (250 RGB LEDs, 1D strip):
     // Effects: 102=Candle Multi, 67=Colorwaves, 107=Noise Pal, 80=Twinklefox,
@@ -117,41 +119,71 @@ public class KitchenCabinetWled
             Colors: [[210, 18, 28], [255, 198, 95], [14, 118, 34]]),
     ];
 
-    private const int NightModeStartHour = 23;
+    internal static readonly TimeSpan EveningEndGraceDelay = TimeSpan.FromSeconds(5);
     private const int NightModeBrightness = 38;
     private const int EffectCycleIntervalMinutes = 12;
     private const int TransitionDuration = 25; // 2.5 seconds (WLED transition is in 100ms units)
+
     public KitchenCabinetWled(
         ILogger<KitchenCabinetWled> logger,
         IScheduler scheduler,
-        Entities entities,
+        NightMode nightMode,
         IHttpClientFactory httpClientFactory,
         IConfiguration configuration,
         HolidayCalendar holidays)
+        : this(
+            logger,
+            scheduler,
+            nightMode,
+            httpClientFactory,
+            configuration,
+            holidays,
+            AstroPeriods.LocalDaytimes,
+            AstroInstants.LocalSunsets.To(TimeZoneInstants.DailyAt(hour: NightMode.ScheduledStartHour)))
+    {
+    }
+
+    internal KitchenCabinetWled(
+        ILogger<KitchenCabinetWled> logger,
+        IScheduler scheduler,
+        NightMode nightMode,
+        IHttpClientFactory httpClientFactory,
+        IConfiguration configuration,
+        HolidayCalendar holidays,
+        IPeriodTimeline daylightPeriod,
+        IPeriodTimeline eveningPeriod)
     {
         _logger = logger;
         _scheduler = scheduler;
-        _entities = entities;
+        _nightMode = nightMode;
         _holidays = holidays;
-        _daylightPeriod = AstroPeriods.LocalDaytimes;
-        _eveningPeriod = AstroInstants.LocalSunsets.To(TimeZoneInstants.DailyAt(hour: NightModeStartHour));
+        _daylightPeriod = daylightPeriod;
+        _eveningPeriod = eveningPeriod;
         _wledIp = configuration.GetValue<string>("Wled:KitchenCabinetsIp") ?? "192.168.1.94";
         _httpClient = httpClientFactory.CreateClient();
         _logger.LogInformation("KitchenCabinetWled: Initializing with WLED IP {Ip}", _wledIp);
 
         SubscribeToDaylightChanges();
-        ScheduleNightModeStart();
+        SubscribeToEveningEnd();
         SubscribeToNightModeChanges();
         SubscribeToHolidayChanges();
 
-        var initialMode = DetermineStartupMode(
+        var initialMode = DetermineMode(
             isDaylight: IsCurrentlyDaylight(),
             isEvening: IsCurrentlyEvening(),
-            isNightModeOn: _entities.InputBoolean.NightMode.IsOn(),
-            localHour: _scheduler.Now.LocalDateTime.Hour);
+            isNightModeOn: _nightMode.IsActive);
 
         _logger.LogInformation("KitchenCabinetWled: Startup mode resolved to {Mode}", initialMode);
         ApplyMode(initialMode);
+    }
+
+    public void Dispose()
+    {
+        CancelEveningEndGraceTimer();
+        _effectCycleSubscription?.Dispose();
+        _effectCycleSubscription = null;
+        _subscriptions.Dispose();
+        GC.SuppressFinalize(this);
     }
 
     private bool IsCurrentlyDaylight() =>
@@ -160,33 +192,7 @@ public class KitchenCabinetWled
     private bool IsCurrentlyEvening() =>
         !IsCurrentlyDaylight() && _eveningPeriod.ContainsInstant(_scheduler.Now.UtcDateTime);
 
-    internal static LightMode DetermineStartupMode(
-        bool isDaylight,
-        bool isEvening,
-        bool isNightModeOn,
-        int localHour)
-    {
-        if (isDaylight)
-        {
-            return LightMode.Off;
-        }
-
-        if (isNightModeOn)
-        {
-            return LightMode.Night;
-        }
-
-        if (isEvening)
-        {
-            return LightMode.Evening;
-        }
-
-        // Between NightModeStartHour (23:00) and midnight, night mode is active even before
-        // NightThermostat turns InputBoolean.NightMode on at 00:00.
-        return localHour >= NightModeStartHour ? LightMode.Night : LightMode.Off;
-    }
-
-    internal static LightMode DetermineModeForNightModeChange(
+    internal static LightMode DetermineMode(
         bool isDaylight,
         bool isEvening,
         bool isNightModeOn)
@@ -202,6 +208,18 @@ public class KitchenCabinetWled
         }
 
         return isEvening ? LightMode.Evening : LightMode.Off;
+    }
+
+    internal static LightMode DetermineModeAtSunset(
+        bool isNightModeOn,
+        int localHour)
+    {
+        if (isNightModeOn)
+        {
+            return LightMode.Night;
+        }
+
+        return localHour < NightMode.ScheduledStartHour ? LightMode.Evening : LightMode.Off;
     }
 
     private void ApplyMode(LightMode mode)
@@ -222,7 +240,7 @@ public class KitchenCabinetWled
 
     private void SubscribeToDaylightChanges()
     {
-        _daylightPeriod.SubscribeStartEnd(
+        _subscriptions.Add(_daylightPeriod.SubscribeStartEnd(
             () =>
             {
                 _logger.LogInformation("KitchenCabinetWled: Sunrise — turning off light for daylight hours");
@@ -230,71 +248,84 @@ public class KitchenCabinetWled
             },
             () =>
             {
-                if (_entities.InputBoolean.NightMode.IsOn())
+                var nextMode = DetermineModeAtSunset(
+                    isNightModeOn: _nightMode.IsActive,
+                    localHour: _scheduler.Now.LocalDateTime.Hour);
+
+                switch (nextMode)
                 {
-                    _logger.LogInformation("KitchenCabinetWled: Sunset while night mode is on — starting night mode");
-                    StartNightMode();
+                    case LightMode.Night:
+                        _logger.LogInformation("KitchenCabinetWled: Sunset while night mode is on — starting night mode");
+                        break;
+                    case LightMode.Evening:
+                        _logger.LogInformation("KitchenCabinetWled: Sunset — starting evening mode");
+                        break;
+                    case LightMode.Off:
+                        _logger.LogInformation("KitchenCabinetWled: Sunset past evening window without night mode — keeping light off");
+                        break;
                 }
-                else if (IsCurrentlyEvening())
-                {
-                    _logger.LogInformation("KitchenCabinetWled: Sunset — starting evening mode");
-                    StartEveningMode();
-                }
-                else
-                {
-                    _logger.LogInformation("KitchenCabinetWled: Sunset past evening window — starting night mode");
-                    StartNightMode();
-                }
+
+                ApplyMode(nextMode);
             },
             _scheduler,
-            includeCurrentSample: false);
+            includeCurrentSample: false));
     }
 
-    private void ScheduleNightModeStart()
+    private void SubscribeToEveningEnd()
     {
-        _scheduler.ScheduleCron($"0 {NightModeStartHour} * * *", () =>
-        {
-            if (IsCurrentlyDaylight())
+        _subscriptions.Add(_eveningPeriod.SubscribeEnd(
+            () =>
             {
-                _logger.LogInformation("KitchenCabinetWled: Skipping scheduled night mode at {Hour}:00 during daylight", NightModeStartHour);
-                return;
-            }
-
-            _logger.LogInformation("KitchenCabinetWled: Night mode scheduled start at {Hour}:00", NightModeStartHour);
-            StartNightMode();
-        });
-    }
-
-    private void SubscribeToNightModeChanges()
-    {
-        _entities.InputBoolean.NightMode
-            .StateChanges()
-            .Subscribe(s =>
-            {
-                if (s.New?.State is not ("on" or "off"))
+                if (_nightMode.IsActive || IsCurrentlyDaylight())
                 {
                     return;
                 }
 
-                var isNightModeOn = s.New.State == "on";
-                var nextMode = DetermineModeForNightModeChange(
-                    isDaylight: IsCurrentlyDaylight(),
-                    isEvening: IsCurrentlyEvening(),
-                    isNightModeOn: isNightModeOn);
+                // Give NightModeManager's scheduled 23:00 activation a brief window to propagate through
+                // Home Assistant before turning off (e.g., when VacationMode suppresses night mode).
+                CancelEveningEndGraceTimer();
+                _eveningEndGraceSubscription = _scheduler.Schedule(
+                    EveningEndGraceDelay,
+                    () =>
+                    {
+                        if (_nightMode.IsActive || IsCurrentlyDaylight() || IsCurrentlyEvening())
+                        {
+                            return;
+                        }
 
-                _logger.LogInformation("KitchenCabinetWled: Night mode turned {State} — switching to {Mode}", s.New.State, nextMode);
-                ApplyMode(nextMode);
-            });
+                        _logger.LogInformation("KitchenCabinetWled: Evening window ended without night mode active — turning off light");
+                        TurnOffLight();
+                    });
+            },
+            _scheduler,
+            includeCurrentSample: false));
+    }
+
+    private void SubscribeToNightModeChanges()
+    {
+        _subscriptions.Add(_nightMode.Changes.Subscribe(isNightModeOn =>
+        {
+            var nextMode = DetermineMode(
+                isDaylight: IsCurrentlyDaylight(),
+                isEvening: IsCurrentlyEvening(),
+                isNightModeOn: isNightModeOn);
+
+            _logger.LogInformation(
+                "KitchenCabinetWled: Night mode turned {State} — switching to {Mode}",
+                isNightModeOn ? "on" : "off",
+                nextMode);
+            ApplyMode(nextMode);
+        }));
     }
 
     private void SubscribeToHolidayChanges()
     {
-        _holidays.Subscribe(
+        _subscriptions.Add(_holidays.Subscribe(
             Holiday.Christmas,
             onStart: () =>
             {
                 _logger.LogInformation("KitchenCabinetWled: Christmas season started");
-                if (IsCurrentlyEvening() && _entities.InputBoolean.NightMode.IsOff())
+                if (IsCurrentlyEvening() && !_nightMode.IsActive)
                 {
                     StartEveningMode();
                 }
@@ -302,12 +333,18 @@ public class KitchenCabinetWled
             onEnd: () =>
             {
                 _logger.LogInformation("KitchenCabinetWled: Christmas season ended");
-                if (IsCurrentlyEvening() && _entities.InputBoolean.NightMode.IsOff())
+                if (IsCurrentlyEvening() && !_nightMode.IsActive)
                 {
                     StartEveningMode();
                 }
             },
-            _scheduler);
+            _scheduler));
+    }
+
+    private void CancelEveningEndGraceTimer()
+    {
+        _eveningEndGraceSubscription?.Dispose();
+        _eveningEndGraceSubscription = null;
     }
 
     internal WledPreset[] GetActiveEveningPresets() =>
@@ -320,6 +357,7 @@ public class KitchenCabinetWled
 
     private void StartEveningMode()
     {
+        CancelEveningEndGraceTimer();
         _effectCycleSubscription?.Dispose();
         _effectCycleSubscription = null;
 
@@ -331,7 +369,7 @@ public class KitchenCabinetWled
             TimeSpan.FromMinutes(EffectCycleIntervalMinutes),
             repeat =>
             {
-                if (_entities.InputBoolean.NightMode.IsOn() || !IsCurrentlyEvening())
+                if (_nightMode.IsActive || !IsCurrentlyEvening())
                 {
                     _logger.LogDebug("KitchenCabinetWled: Stopping effect cycle - night mode on or outside evening hours");
                     return;
@@ -397,6 +435,7 @@ public class KitchenCabinetWled
 
     private void StartNightMode()
     {
+        CancelEveningEndGraceTimer();
         _effectCycleSubscription?.Dispose();
         _effectCycleSubscription = null;
 
@@ -427,6 +466,7 @@ public class KitchenCabinetWled
 
     private void TurnOffLight()
     {
+        CancelEveningEndGraceTimer();
         _effectCycleSubscription?.Dispose();
         _effectCycleSubscription = null;
 
