@@ -2,6 +2,7 @@ using System.Reactive.Concurrency;
 using System.Reactive.Subjects;
 using System.Text.Json;
 using HomeAssistantApps;
+using HomeAssistantApps.modules;
 using HomeAssistantGenerated;
 using Microsoft.Extensions.Logging.Abstractions;
 using NetDaemon.HassModel;
@@ -16,7 +17,7 @@ public class ChristmasIndoorTests
     private const string PlaylistEntityId = "input_boolean.christmas_tree_playlist";
     private const string ModeEntityId = "select.twinkly_49bf39_mode";
     private const string OverCabinetEntityId = "light.over_cabinet_christmas_lights";
-    private const string TokenUserId = "netdaemon-token-user";
+    private const string NetDaemonUserId = "netdaemon-resolved-user";
     private const string HumanUserId = "human-user-id";
 
     private static DateTimeOffset LocalTime(int year, int month, int day, int hour, int minute = 0)
@@ -90,8 +91,8 @@ public class ChristmasIndoorTests
         harness.AdvanceBy(TimeSpan.FromSeconds(1));
         Assert.Equal(["CandyCane"], harness.TreeTurnOnEffects);
 
-        // Simulate HA applying the requested effect with NetDaemon's token user ID
-        harness.SetTree(state: "on", effect: "CandyCane", effectList: ["Sparkle", "CandyCane"], userId: TokenUserId);
+        // Simulate HA applying the requested effect with NetDaemon's resolved user ID
+        harness.SetTree(state: "on", effect: "CandyCane", effectList: ["Sparkle", "CandyCane"], userId: NetDaemonUserId);
         Assert.Empty(harness.PlaylistTurnOffCalls);
 
         // Next 10m rotates to "Sparkle"
@@ -159,7 +160,7 @@ public class ChristmasIndoorTests
     }
 
     [Fact]
-    public void OwnRotationEcho_WithMismatchedTokenUserId_DoesNotTurnOffPlaylist()
+    public void OwnRotationEcho_WithMismatchedUserId_DoesNotTurnOffPlaylist()
     {
         var harness = new TestHarness(
             treeState: "on",
@@ -171,7 +172,7 @@ public class ChristmasIndoorTests
         harness.AdvanceBy(ChristmasIndoor.RotationInterval);
         Assert.Equal(["CandyCane"], harness.TreeTurnOnEffects);
 
-        // HA add-on / Supervisor token emits a non-null UserId different from configured TokenUserId
+        // State echo emits a non-null UserId different from resolved NetDaemon identity
         harness.AdvanceBy(TimeSpan.FromSeconds(1));
         harness.SetTree(state: "on", effect: "CandyCane", effectList: ["Sparkle", "CandyCane"], userId: "supervisor-addon-user");
         Assert.Empty(harness.PlaylistTurnOffCalls);
@@ -195,7 +196,7 @@ public class ChristmasIndoorTests
         Assert.Equal(["CandyCane"], harness.TreeTurnOnEffects);
 
         // Optimistic HA state update applies CandyCane
-        harness.SetTree(state: "on", effect: "CandyCane", effectList: ["Sparkle", "CandyCane"], userId: TokenUserId);
+        harness.SetTree(state: "on", effect: "CandyCane", effectList: ["Sparkle", "CandyCane"], userId: NetDaemonUserId);
 
         // In-flight Twinkly poll finishes 2s later with stale previous effect ("Sparkle") and null UserId
         harness.AdvanceBy(TimeSpan.FromSeconds(2));
@@ -230,6 +231,79 @@ public class ChristmasIndoorTests
         // Switching from "movie" to "color" while on disables playlist
         harness.SetMode("movie", userId: null);
         harness.SetMode("color", userId: HumanUserId);
+        Assert.Single(harness.PlaylistTurnOffCalls);
+    }
+
+    [Fact]
+    public void OwnModeChange_MatchingHomeAssistantIdentity_DoesNotTurnOffPlaylist()
+    {
+        var harness = new TestHarness(
+            treeState: "on",
+            treeEffect: "Sparkle",
+            effectList: ["Sparkle", "CandyCane"],
+            playlistState: "on",
+            modeState: "movie");
+        using var app = harness.CreateApp();
+
+        harness.SetMode("color", userId: NetDaemonUserId);
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+    }
+
+    [Fact]
+    public void UnresolvedIdentity_SkipsModeOverride_StillProtectsRecentRotationAndCatchesManualEffect()
+    {
+        var harness = new TestHarness(
+            treeState: "on",
+            treeEffect: "Sparkle",
+            effectList: ["Sparkle", "CandyCane", "Snow"],
+            playlistState: "on",
+            modeState: "movie",
+            currentUserId: null);
+        using var app = harness.CreateApp();
+
+        // Mode change is ignored while NetDaemon identity is unresolved
+        harness.SetMode("color", userId: HumanUserId);
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+
+        // Recent rotation echo still protected even before identity resolves
+        harness.AdvanceBy(ChristmasIndoor.RotationInterval);
+        var requested = Assert.Single(harness.TreeTurnOnEffects);
+        var otherUnrequested = new[] { "CandyCane", "Snow" }.First(e => e != requested);
+
+        harness.SetTree(state: "on", effect: requested, effectList: ["Sparkle", "CandyCane", "Snow"], userId: NetDaemonUserId);
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+
+        // Unrequested manual effect change still turns off playlist
+        harness.SetTree(state: "on", effect: otherUnrequested, effectList: ["Sparkle", "CandyCane", "Snow"], userId: HumanUserId);
+        Assert.Single(harness.PlaylistTurnOffCalls);
+    }
+
+    [Fact]
+    public void IdentityUpdatedAfterReconnect_UsesLatestResolvedUserId()
+    {
+        const string initialUserId = "initial-netdaemon-user";
+        const string reconnectedUserId = "reconnected-netdaemon-user";
+
+        var harness = new TestHarness(
+            treeState: "on",
+            treeEffect: "Sparkle",
+            effectList: ["Sparkle", "CandyCane", "Snow"],
+            playlistState: "on",
+            modeState: "movie",
+            currentUserId: initialUserId);
+        using var app = harness.CreateApp();
+
+        // Simulate HomeAssistantIdentity refreshing on HA reconnect
+        harness.SetCurrentUserId(reconnectedUserId);
+
+        // Effect and mode changes from the new NetDaemon user ID are recognized as self
+        harness.SetTree(state: "on", effect: "CandyCane", effectList: ["Sparkle", "CandyCane", "Snow"], userId: reconnectedUserId);
+        harness.SetMode("color", userId: reconnectedUserId);
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+
+        // Mode change from the stale old user ID is no longer treated as self
+        harness.SetMode("movie", userId: reconnectedUserId);
+        harness.SetMode("playlist", userId: initialUserId);
         Assert.Single(harness.PlaylistTurnOffCalls);
     }
 
@@ -359,6 +433,7 @@ public class ChristmasIndoorTests
     {
         private readonly FakeHaContext _ha = new();
         private readonly HistoricalScheduler _scheduler = new();
+        private readonly FakeHomeAssistantIdentity _identity;
 
         public List<string> TopperCalls { get; } = [];
         public List<string> PlaylistTurnOffCalls { get; } = [];
@@ -372,8 +447,10 @@ public class ChristmasIndoorTests
             string[]? effectList = null,
             string playlistState = "on",
             string modeState = "movie",
-            string overCabinetState = "unavailable")
+            string overCabinetState = "unavailable",
+            string? currentUserId = NetDaemonUserId)
         {
+            _identity = new FakeHomeAssistantIdentity(currentUserId);
             _scheduler.AdvanceTo(startTime ?? LocalTime(2026, 12, 1, 14, 0));
 
             _ha.OnServiceCall = (domain, service, target, data) =>
@@ -420,15 +497,10 @@ public class ChristmasIndoorTests
         public ChristmasIndoor CreateApp()
         {
             var entities = new Entities(_ha);
-            var config = new ConfigurationBuilder()
-                .AddInMemoryCollection(new Dictionary<string, string?>
-                {
-                    ["HomeAssistant:TokenUserId"] = TokenUserId
-                })
-                .Build();
-
-            return new ChristmasIndoor(NullLogger<ChristmasIndoor>.Instance, entities, _scheduler, config);
+            return new ChristmasIndoor(NullLogger<ChristmasIndoor>.Instance, entities, _scheduler, _identity);
         }
+
+        public void SetCurrentUserId(string? userId) => _identity.CurrentUserId = userId;
 
         public void AdvanceBy(TimeSpan delta) => _scheduler.AdvanceBy(delta);
 
@@ -457,6 +529,19 @@ public class ChristmasIndoorTests
                 effect_list = effectList
             };
         }
+    }
+
+    private sealed class FakeHomeAssistantIdentity(string? currentUserId) : IHomeAssistantIdentity
+    {
+        public string? CurrentUserId { get; set; } = currentUserId;
+        public string? CurrentUserName { get; set; } = "NetDaemon";
+
+        public bool IsSelf(Context? context) => IsSelf(context?.UserId);
+
+        public bool IsSelf(string? userId) =>
+            !string.IsNullOrEmpty(CurrentUserId)
+            && !string.IsNullOrEmpty(userId)
+            && string.Equals(CurrentUserId, userId, StringComparison.Ordinal);
     }
 
     private sealed class FakeHaContext : IHaContext
