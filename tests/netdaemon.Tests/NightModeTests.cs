@@ -4,6 +4,7 @@ using System.Reactive.Subjects;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HomeAssistantApps;
+using HomeAssistantApps.modules;
 using HomeAssistantGenerated;
 using Microsoft.Extensions.Logging.Abstractions;
 using NetDaemon.HassModel;
@@ -324,6 +325,7 @@ public class NightModeTests
             new StubHttpClientFactory(wledHandler),
             new ConfigurationBuilder().Build(),
             new HolidayCalendar(),
+            new StubHomeAssistantIdentity(),
             daylight,
             evening);
 
@@ -376,6 +378,7 @@ public class NightModeTests
             new StubHttpClientFactory(wledHandler),
             new ConfigurationBuilder().Build(),
             new HolidayCalendar(),
+            new StubHomeAssistantIdentity(),
             daylight,
             evening);
 
@@ -419,6 +422,7 @@ public class NightModeTests
             new StubHttpClientFactory(wledHandler),
             new ConfigurationBuilder().Build(),
             new HolidayCalendar(),
+            new StubHomeAssistantIdentity(),
             daylight,
             evening);
 
@@ -539,5 +543,13 @@ public class NightModeTests
             _states[entityId] = newState;
             _stateChanges.OnNext(new StateChange(new Entity(this, entityId), oldState, newState));
         }
+    }
+
+    private sealed class StubHomeAssistantIdentity : IHomeAssistantIdentity
+    {
+        public string? CurrentUserId => null;
+        public string? CurrentUserName => null;
+        public bool IsSelf(Context? context) => false;
+        public bool IsSelf(string? userId) => false;
     }
 }

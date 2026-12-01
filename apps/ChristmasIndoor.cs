@@ -25,13 +25,14 @@ public class ChristmasIndoor : IDisposable
     private readonly InputBooleanEntity _playlist;
     private readonly SelectEntity _mode;
     private readonly LightEntity _overCabinetLights;
-    private readonly string? _tokenUserId;
+    private readonly IHomeAssistantIdentity _identity;
     private readonly IPeriodTimeline _overCabinetEveningPeriod;
     private readonly CompositeDisposable _subscriptions = new();
     private readonly Lock _lock = new();
 
     private List<string> _effects = [];
     private int _effectIdx = -1;
+    private string? _previousEffect;
     private string? _lastRequestedEffect;
     private DateTimeOffset? _lastRequestedAt;
     private bool _turnedOnOverCabinet;
@@ -40,7 +41,7 @@ public class ChristmasIndoor : IDisposable
         ILogger<ChristmasIndoor> logger,
         Entities entities,
         IScheduler scheduler,
-        IConfiguration configuration)
+        IHomeAssistantIdentity identity)
     {
         _logger = logger;
         _scheduler = scheduler;
@@ -49,7 +50,7 @@ public class ChristmasIndoor : IDisposable
         _playlist = entities.InputBoolean.ChristmasTreePlaylist;
         _mode = entities.Select.Twinkly49bf39Mode;
         _overCabinetLights = entities.Light.OverCabinetChristmasLights;
-        _tokenUserId = configuration.GetValue<string>("HomeAssistant:TokenUserId");
+        _identity = identity;
 
         _overCabinetEveningPeriod = TimeZoneInstants.DailyAt(hour: OverCabinetStartHour)
             .To(TimeZoneInstants.DailyAt(hour: OverCabinetEndHour));
@@ -195,6 +196,7 @@ public class ChristmasIndoor : IDisposable
         if (_tree.State != "on" || _playlist.State != "on")
             return;
 
+        string? previousEffect;
         string nextEffect;
         lock (_lock)
         {
@@ -207,19 +209,21 @@ public class ChristmasIndoor : IDisposable
             if (_effects.Count == 0)
                 return;
 
+            previousEffect = _tree.Attributes?.Effect;
             _effectIdx = (_effectIdx + 1) % _effects.Count;
 
-            if (_effects.Count > 1 && string.Equals(_effects[_effectIdx], _tree.Attributes?.Effect, StringComparison.Ordinal))
+            if (_effects.Count > 1 && string.Equals(_effects[_effectIdx], previousEffect, StringComparison.Ordinal))
             {
                 _effectIdx = (_effectIdx + 1) % _effects.Count;
             }
 
             nextEffect = _effects[_effectIdx];
+            _previousEffect = previousEffect;
             _lastRequestedEffect = nextEffect;
             _lastRequestedAt = _scheduler.Now;
         }
 
-        _logger.LogDebug("ChristmasIndoor: Rotating effect to {Effect}", nextEffect);
+        _logger.LogInformation("ChristmasIndoor: Rotating effect from {PreviousEffect} to {NextEffect}", previousEffect, nextEffect);
         _tree.TurnOn(effect: nextEffect);
     }
 
@@ -268,7 +272,7 @@ public class ChristmasIndoor : IDisposable
         if (change.Old?.State != "on" || change.New?.State != "on")
             return;
 
-        if (_playlist.State != "on" || string.IsNullOrEmpty(_tokenUserId))
+        if (_playlist.State != "on")
             return;
 
         var oldEffect = change.Old?.Attributes?.Effect;
@@ -276,22 +280,48 @@ public class ChristmasIndoor : IDisposable
         if (string.Equals(newEffect, oldEffect, StringComparison.Ordinal))
             return;
 
-        var userId = change.New?.Context?.UserId;
-        if (string.Equals(userId, _tokenUserId, StringComparison.Ordinal))
+        var context = change.New?.Context;
+        var userId = context?.UserId;
+        if (_identity.IsSelf(context))
             return;
 
-        if (userId is null && IsRecentOwnEffectEcho(newEffect))
+        if (IsRecentOwnEffectTransition(oldEffect, newEffect, userId))
+        {
+            if (!string.IsNullOrEmpty(userId))
+            {
+                var currentUserId = _identity.CurrentUserId;
+                if (string.IsNullOrEmpty(currentUserId))
+                {
+                    _logger.LogDebug(
+                        "ChristmasIndoor: Effect change to {Effect} matched recent rotation while NetDaemon identity is unresolved (Context.UserId={UserId})",
+                        newEffect, userId);
+                }
+                else if (!string.Equals(userId, currentUserId, StringComparison.Ordinal))
+                {
+                    _logger.LogWarning(
+                        "ChristmasIndoor: Effect change to {Effect} matched recent rotation, but Context.UserId ({UserId}) does not match resolved NetDaemon user ID ({CurrentUserId})",
+                        newEffect, userId, currentUserId);
+                }
+            }
+
             return;
+        }
+
+        string? lastRequestedEffect;
+        lock (_lock)
+        {
+            lastRequestedEffect = _lastRequestedEffect;
+        }
 
         _logger.LogInformation(
-            "ChristmasIndoor: Effect changed manually from {OldEffect} to {NewEffect}; turning off playlist",
-            oldEffect, newEffect);
+            "ChristmasIndoor: Effect changed manually from {OldEffect} to {NewEffect} (userId={UserId}, parentId={ParentId}, lastRequested={LastRequestedEffect}); turning off playlist",
+            oldEffect, newEffect, userId, context?.ParentId, lastRequestedEffect);
         _playlist.TurnOff();
     }
 
     private void OnTwinklyModeChanged(StateChange<SelectEntity, EntityState<SelectAttributes>> change)
     {
-        if (_tree.State != "on" || _playlist.State != "on" || string.IsNullOrEmpty(_tokenUserId))
+        if (_tree.State != "on" || _playlist.State != "on" || string.IsNullOrEmpty(_identity.CurrentUserId))
             return;
 
         if (!string.Equals(change.Old?.State, "movie", StringComparison.OrdinalIgnoreCase))
@@ -307,23 +337,41 @@ public class ChristmasIndoor : IDisposable
             return;
         }
 
-        if (string.Equals(change.New?.Context?.UserId, _tokenUserId, StringComparison.Ordinal))
+        var context = change.New?.Context;
+        if (_identity.IsSelf(context))
             return;
 
         _logger.LogInformation(
-            "ChristmasIndoor: Twinkly mode changed manually from {OldMode} to {NewMode}; turning off playlist",
-            change.Old?.State, newMode);
+            "ChristmasIndoor: Twinkly mode changed manually from {OldMode} to {NewMode} (userId={UserId}, parentId={ParentId}); turning off playlist",
+            change.Old?.State, newMode, context?.UserId, context?.ParentId);
         _playlist.TurnOff();
     }
 
-    private bool IsRecentOwnEffectEcho(string? effect)
+    private bool IsRecentOwnEffectTransition(string? oldEffect, string? newEffect, string? userId)
     {
         lock (_lock)
         {
-            return effect is not null
-                && string.Equals(effect, _lastRequestedEffect, StringComparison.Ordinal)
-                && _lastRequestedAt is not null
-                && (_scheduler.Now - _lastRequestedAt.Value) <= OwnEffectEchoWindow;
+            if (_lastRequestedEffect is null
+                || _lastRequestedAt is null
+                || (_scheduler.Now - _lastRequestedAt.Value) > OwnEffectEchoWindow)
+            {
+                return false;
+            }
+
+            // Direct echo of our own TurnOn(effect: _lastRequestedEffect), regardless of user ID mismatch or null poll context
+            if (string.Equals(newEffect, _lastRequestedEffect, StringComparison.Ordinal))
+                return true;
+
+            // Transient revert from an in-flight Twinkly coordinator poll completing right after TurnOn
+            if (userId is null
+                && _previousEffect is not null
+                && string.Equals(oldEffect, _lastRequestedEffect, StringComparison.Ordinal)
+                && string.Equals(newEffect, _previousEffect, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            return false;
         }
     }
 
