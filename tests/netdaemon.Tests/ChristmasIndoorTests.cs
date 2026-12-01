@@ -140,6 +140,30 @@ public class ChristmasIndoorTests
         var harness = new TestHarness(
             treeState: "on",
             treeEffect: "Sparkle",
+            effectList: ["Sparkle", "CandyCane", "Snow"],
+            playlistState: "on");
+        using var app = harness.CreateApp();
+
+        harness.AdvanceBy(ChristmasIndoor.RotationInterval);
+        var requested = Assert.Single(harness.TreeTurnOnEffects);
+        var otherUnrequested = new[] { "CandyCane", "Snow" }.First(e => e != requested);
+
+        // Coordinator poll updates effect 15s later with null UserId
+        harness.AdvanceBy(TimeSpan.FromSeconds(15));
+        harness.SetTree(state: "on", effect: requested, effectList: ["Sparkle", "CandyCane", "Snow"], userId: null);
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+
+        // External change (e.g., Twinkly mobile app) to a different effect still turns off playlist
+        harness.SetTree(state: "on", effect: otherUnrequested, effectList: ["Sparkle", "CandyCane", "Snow"], userId: null);
+        Assert.Single(harness.PlaylistTurnOffCalls);
+    }
+
+    [Fact]
+    public void OwnRotationEcho_WithMismatchedTokenUserId_DoesNotTurnOffPlaylist()
+    {
+        var harness = new TestHarness(
+            treeState: "on",
+            treeEffect: "Sparkle",
             effectList: ["Sparkle", "CandyCane"],
             playlistState: "on");
         using var app = harness.CreateApp();
@@ -147,14 +171,41 @@ public class ChristmasIndoorTests
         harness.AdvanceBy(ChristmasIndoor.RotationInterval);
         Assert.Equal(["CandyCane"], harness.TreeTurnOnEffects);
 
-        // Coordinator poll updates effect 15s later with null UserId
-        harness.AdvanceBy(TimeSpan.FromSeconds(15));
-        harness.SetTree(state: "on", effect: "CandyCane", effectList: ["Sparkle", "CandyCane"], userId: null);
+        // HA add-on / Supervisor token emits a non-null UserId different from configured TokenUserId
+        harness.AdvanceBy(TimeSpan.FromSeconds(1));
+        harness.SetTree(state: "on", effect: "CandyCane", effectList: ["Sparkle", "CandyCane"], userId: "supervisor-addon-user");
         Assert.Empty(harness.PlaylistTurnOffCalls);
 
-        // External change (e.g., Twinkly mobile app) to a different effect still turns off playlist
-        harness.SetTree(state: "on", effect: "Sparkle", effectList: ["Sparkle", "CandyCane"], userId: null);
+        // A human reverting back to the previous effect via HA UI still turns off playlist
+        harness.SetTree(state: "on", effect: "Sparkle", effectList: ["Sparkle", "CandyCane"], userId: HumanUserId);
         Assert.Single(harness.PlaylistTurnOffCalls);
+    }
+
+    [Fact]
+    public void StaleCoordinatorPollBounceBack_RightAfterRotation_DoesNotTurnOffPlaylist()
+    {
+        var harness = new TestHarness(
+            treeState: "on",
+            treeEffect: "Sparkle",
+            effectList: ["Sparkle", "CandyCane"],
+            playlistState: "on");
+        using var app = harness.CreateApp();
+
+        harness.AdvanceBy(ChristmasIndoor.RotationInterval);
+        Assert.Equal(["CandyCane"], harness.TreeTurnOnEffects);
+
+        // Optimistic HA state update applies CandyCane
+        harness.SetTree(state: "on", effect: "CandyCane", effectList: ["Sparkle", "CandyCane"], userId: TokenUserId);
+
+        // In-flight Twinkly poll finishes 2s later with stale previous effect ("Sparkle") and null UserId
+        harness.AdvanceBy(TimeSpan.FromSeconds(2));
+        harness.SetTree(state: "on", effect: "Sparkle", effectList: ["Sparkle", "CandyCane"], userId: null);
+
+        // Next poll settles on CandyCane
+        harness.AdvanceBy(TimeSpan.FromSeconds(30));
+        harness.SetTree(state: "on", effect: "CandyCane", effectList: ["Sparkle", "CandyCane"], userId: null);
+
+        Assert.Empty(harness.PlaylistTurnOffCalls);
     }
 
     [Fact]
