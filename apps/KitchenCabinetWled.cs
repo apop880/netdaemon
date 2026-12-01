@@ -73,7 +73,7 @@ public class KitchenCabinetWled : IDisposable
     private readonly IPeriodTimeline _daylightPeriod;
     private readonly IPeriodTimeline _eveningPeriod;
     private readonly string _wledIp;
-    private readonly string? _tokenUserId;
+    private readonly IHomeAssistantIdentity _identity;
     private readonly HttpClient _httpClient;
     private readonly CompositeDisposable _subscriptions = new();
     private readonly CancellationTokenSource _cts = new();
@@ -171,7 +171,8 @@ public class KitchenCabinetWled : IDisposable
         NightMode nightMode,
         IHttpClientFactory httpClientFactory,
         IConfiguration configuration,
-        HolidayCalendar holidays)
+        HolidayCalendar holidays,
+        IHomeAssistantIdentity identity)
         : this(
             logger,
             scheduler,
@@ -179,6 +180,7 @@ public class KitchenCabinetWled : IDisposable
             httpClientFactory,
             configuration,
             holidays,
+            identity,
             AstroPeriods.LocalDaytimes,
             AstroInstants.LocalSunsets.To(TimeZoneInstants.DailyAt(hour: NightMode.ScheduledStartHour)),
             entities)
@@ -192,6 +194,7 @@ public class KitchenCabinetWled : IDisposable
         IHttpClientFactory httpClientFactory,
         IConfiguration configuration,
         HolidayCalendar holidays,
+        IHomeAssistantIdentity identity,
         IPeriodTimeline daylightPeriod,
         IPeriodTimeline eveningPeriod,
         Entities? entities = null)
@@ -206,7 +209,7 @@ public class KitchenCabinetWled : IDisposable
         _daylightPeriod = daylightPeriod;
         _eveningPeriod = eveningPeriod;
         _wledIp = configuration.GetValue<string>("Wled:KitchenCabinetsIp") ?? "192.168.1.94";
-        _tokenUserId = configuration.GetValue<string>("HomeAssistant:TokenUserId");
+        _identity = identity;
         _httpClient = httpClientFactory.CreateClient();
         _logger.LogInformation("KitchenCabinetWled: Initializing with WLED IP {Ip}", _wledIp);
 
@@ -637,7 +640,7 @@ public class KitchenCabinetWled : IDisposable
 
                     if (s.New.State == "off")
                     {
-                        if (IsRecentOwnPlaylistChange("off", s.New.Context?.UserId))
+                        if (IsRecentOwnPlaylistChange("off", s.New.Context))
                         {
                             return;
                         }
@@ -647,7 +650,7 @@ public class KitchenCabinetWled : IDisposable
                         return;
                     }
 
-                    if (IsRecentOwnPlaylistChange("on", s.New.Context?.UserId))
+                    if (IsRecentOwnPlaylistChange("on", s.New.Context))
                     {
                         return;
                     }
@@ -724,8 +727,7 @@ public class KitchenCabinetWled : IDisposable
                     return;
                 }
 
-                if (!string.IsNullOrEmpty(_tokenUserId)
-                    && string.Equals(s.New.Context?.UserId, _tokenUserId, StringComparison.Ordinal))
+                if (_identity.IsSelf(s.New.Context))
                 {
                     return;
                 }
@@ -1140,10 +1142,9 @@ public class KitchenCabinetWled : IDisposable
         }
     }
 
-    private bool IsRecentOwnPlaylistChange(string state, string? userId)
+    private bool IsRecentOwnPlaylistChange(string state, Context? context)
     {
-        if (!string.IsNullOrEmpty(_tokenUserId)
-            && string.Equals(userId, _tokenUserId, StringComparison.Ordinal))
+        if (_identity.IsSelf(context))
         {
             return true;
         }

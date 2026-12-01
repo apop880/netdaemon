@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HomeAssistantApps;
+using HomeAssistantApps.modules;
 using HomeAssistantGenerated;
 using Microsoft.Extensions.Logging.Abstractions;
 using NetDaemon.HassModel;
@@ -20,7 +21,7 @@ public class KitchenCabinetWledTests
     private const string PlaylistEntityId = "input_boolean.kitchen_cabinets_playlist";
     private const string NextPresetEntityId = "input_button.kitchen_cabinets_next_preset";
     private const string PresetSelectEntityId = "select.kitchen_cabinets_preset";
-    private const string TokenUserId = "netdaemon-token-user";
+    private const string NetDaemonUserId = "netdaemon-user-id";
     private const string HumanUserId = "human-user-id";
 
     private static DateTimeOffset LocalTime(int year, int month, int day, int hour, int minute = 0)
@@ -298,10 +299,100 @@ public class KitchenCabinetWledTests
         Assert.Contains(harness.Wled.PostedPayloads, p => p["ps"] is not null);
     }
 
+    [Fact]
+    public void PresetSelectChanged_ByMatchingSelfIdentity_DoesNotAutoPause_WhileMismatchDoes()
+    {
+        var harness = new TestHarness(startTime: LocalTime(2026, 12, 15, 19, 0));
+        using var app = harness.CreateApp();
+
+        var initialPresetId = harness.Wled.PostedPayloads[0]["ps"]!.GetValue<int>();
+        var otherName = initialPresetId == 10 ? "Christmas - Crimson Candle" : "Christmas - Vintage C9";
+
+        // Past the local grace window, a change attributed to NetDaemon's own identity does NOT auto-pause
+        harness.AdvanceBy(TimeSpan.FromSeconds(KitchenCabinetWled.OwnChangeGraceSeconds + 10));
+        harness.SetPresetSelect(otherName, userId: NetDaemonUserId);
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+        Assert.Equal("on", harness.GetEntityState(PlaylistEntityId));
+
+        // Still rotates on the next cycle tick
+        var countBeforeCycle = harness.Wled.PostedPayloads.Count;
+        harness.AdvanceBy(TimeSpan.FromMinutes(KitchenCabinetWled.EffectCycleIntervalMinutes));
+        Assert.Equal(countBeforeCycle + 1, harness.Wled.PostedPayloads.Count);
+
+        // Past the grace window, a change attributed to another user auto-pauses
+        harness.AdvanceBy(TimeSpan.FromSeconds(KitchenCabinetWled.OwnChangeGraceSeconds + 10));
+        var currentPresetId = harness.Wled.PostedPayloads[^1]["ps"]!.GetValue<int>();
+        var manualName = currentPresetId == 10 ? "Christmas - Crimson Candle" : "Christmas - Vintage C9";
+        harness.SetPresetSelect(manualName, userId: HumanUserId);
+        Assert.Equal(["turn_off"], harness.PlaylistTurnOffCalls);
+        Assert.Equal("off", harness.GetEntityState(PlaylistEntityId));
+    }
+
+    [Fact]
+    public void IdentityUnresolved_PreservesLocalGraceWindow_AndAutoPausesExternalChanges()
+    {
+        var harness = new TestHarness(
+            startTime: LocalTime(2026, 12, 15, 19, 0),
+            currentUserId: null);
+        using var app = harness.CreateApp();
+
+        var initialPresetId = harness.Wled.PostedPayloads[0]["ps"]!.GetValue<int>();
+        var initialPresetName = harness.Wled.GetPresetName(initialPresetId)!;
+
+        // Within local grace window, own echo with null context does NOT auto-pause even while identity is unresolved
+        harness.AdvanceBy(TimeSpan.FromSeconds(2));
+        harness.SetPresetSelect(initialPresetName, userId: null);
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+
+        // Outside local grace window, a change to another preset auto-pauses when identity is unresolved
+        harness.AdvanceBy(TimeSpan.FromSeconds(KitchenCabinetWled.OwnChangeGraceSeconds + 10));
+        var otherName = initialPresetId == 10 ? "Christmas - Crimson Candle" : "Christmas - Vintage C9";
+        harness.SetPresetSelect(otherName, userId: NetDaemonUserId);
+        Assert.Equal(["turn_off"], harness.PlaylistTurnOffCalls);
+        Assert.Equal("off", harness.GetEntityState(PlaylistEntityId));
+    }
+
+    [Fact]
+    public void PlaylistChanged_BySelfIdentityOrEchoWindow_IsIgnored_WhileHumanToggleStopsRotation()
+    {
+        // Start with unresolved identity before sunset so sunset reset relies on local echo-window guard
+        var harness = new TestHarness(
+            startTime: LocalTime(2026, 12, 15, 14, 0),
+            playlistState: "off",
+            currentUserId: null,
+            serviceCallEchoUserId: null);
+        using var app = harness.CreateApp();
+
+        // Sunset resets playlist to on (with null context echo) -> echo-window prevents duplicate resume and rotation runs
+        harness.AdvanceTo(LocalTime(2026, 12, 15, 19, 0));
+        Assert.Equal(["turn_on"], harness.PlaylistTurnOnCalls);
+        Assert.Equal("on", harness.GetEntityState(PlaylistEntityId));
+        var postsAtSunset = harness.Wled.PostedPayloads.Count;
+        Assert.True(postsAtSunset >= 2);
+
+        // Once identity resolves, a self-attributed playlist turn-off outside grace window is ignored (keeps rotating)
+        harness.SetCurrentUserId(NetDaemonUserId);
+        harness.AdvanceBy(TimeSpan.FromSeconds(KitchenCabinetWled.OwnChangeGraceSeconds + 10));
+        harness.SetPlaylist("off", userId: NetDaemonUserId);
+        harness.SetPlaylist("on", userId: NetDaemonUserId);
+        Assert.Equal(postsAtSunset, harness.Wled.PostedPayloads.Count);
+
+        // Next cycle tick still fires because self-attributed off did not stop evening timers
+        harness.AdvanceBy(TimeSpan.FromMinutes(KitchenCabinetWled.EffectCycleIntervalMinutes));
+        Assert.Equal(postsAtSunset + 1, harness.Wled.PostedPayloads.Count);
+
+        // A human turning playlist off stops rotation
+        harness.SetPlaylist("off", userId: HumanUserId);
+        var postsBeforeHoldCycle = harness.Wled.PostedPayloads.Count;
+        harness.AdvanceBy(TimeSpan.FromMinutes(KitchenCabinetWled.EffectCycleIntervalMinutes));
+        Assert.Equal(postsBeforeHoldCycle, harness.Wled.PostedPayloads.Count);
+    }
+
     private sealed class TestHarness
     {
         private readonly FakeHaContext _ha = new();
         private readonly HistoricalScheduler _scheduler = new();
+        private readonly FakeHomeAssistantIdentity _identity;
 
         public FakeWledServer Wled { get; } = new();
         public List<string> PlaylistTurnOffCalls { get; } = [];
@@ -311,8 +402,11 @@ public class KitchenCabinetWledTests
             DateTimeOffset? startTime = null,
             string nightModeState = "off",
             string playlistState = "on",
-            string presetSelectState = "unknown")
+            string presetSelectState = "unknown",
+            string? currentUserId = NetDaemonUserId,
+            string? serviceCallEchoUserId = NetDaemonUserId)
         {
+            _identity = new FakeHomeAssistantIdentity(currentUserId);
             Coordinates.Local = new Coordinates(41.8781, -87.6298, 180);
             _scheduler.AdvanceTo(startTime ?? LocalTime(2026, 12, 15, 19, 0));
 
@@ -324,12 +418,12 @@ public class KitchenCabinetWledTests
                     if (service == "turn_off")
                     {
                         PlaylistTurnOffCalls.Add(service);
-                        _ha.SetState(PlaylistEntityId, "off", userId: TokenUserId);
+                        _ha.SetState(PlaylistEntityId, "off", userId: serviceCallEchoUserId);
                     }
                     else if (service == "turn_on")
                     {
                         PlaylistTurnOnCalls.Add(service);
-                        _ha.SetState(PlaylistEntityId, "on", userId: TokenUserId);
+                        _ha.SetState(PlaylistEntityId, "on", userId: serviceCallEchoUserId);
                     }
                 }
             };
@@ -347,8 +441,7 @@ public class KitchenCabinetWledTests
             var config = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    ["Wled:KitchenCabinetsIp"] = "192.168.1.94",
-                    ["HomeAssistant:TokenUserId"] = TokenUserId
+                    ["Wled:KitchenCabinetsIp"] = "192.168.1.94"
                 })
                 .Build();
 
@@ -359,8 +452,11 @@ public class KitchenCabinetWledTests
                 nightMode,
                 new FakeHttpClientFactory(Wled),
                 config,
-                new HolidayCalendar());
+                new HolidayCalendar(),
+                _identity);
         }
+
+        public void SetCurrentUserId(string? userId) => _identity.CurrentUserId = userId;
 
         public void AdvanceBy(TimeSpan delta) => _scheduler.AdvanceBy(delta);
 
@@ -376,6 +472,19 @@ public class KitchenCabinetWledTests
 
         public void PressNextPreset() =>
             _ha.SetState(NextPresetEntityId, _scheduler.Now.ToString("O"), userId: HumanUserId);
+    }
+
+    private sealed class FakeHomeAssistantIdentity(string? currentUserId) : IHomeAssistantIdentity
+    {
+        public string? CurrentUserId { get; set; } = currentUserId;
+        public string? CurrentUserName { get; set; } = "NetDaemon";
+
+        public bool IsSelf(Context? context) => IsSelf(context?.UserId);
+
+        public bool IsSelf(string? userId) =>
+            !string.IsNullOrEmpty(CurrentUserId)
+            && !string.IsNullOrEmpty(userId)
+            && string.Equals(CurrentUserId, userId, StringComparison.Ordinal);
     }
 
     private sealed class FakeHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
