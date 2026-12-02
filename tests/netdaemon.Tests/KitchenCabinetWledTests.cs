@@ -300,6 +300,38 @@ public class KitchenCabinetWledTests
     }
 
     [Fact]
+    public void NextSunset_StartsEveningMode_WhenPlaylistTurnOnEchoIsDeferred()
+    {
+        // Mirror real Home Assistant behavior: input_boolean.turn_on does not synchronously update entity state
+        var startTime = LocalTime(2026, 12, 15, 14, 0);
+        var harness = new TestHarness(
+            startTime: startTime,
+            playlistState: "off",
+            deferPlaylistServiceEcho: true);
+        using var app = harness.CreateApp();
+
+        Assert.Equal("off", harness.GetEntityState(PlaylistEntityId));
+
+        // Advance to 1 second past exact sunset while HA has not yet echoed "on"
+        var sunsetUtc = AstroInstants.LocalSunsets.GetNextUtcInstant(startTime.UtcDateTime)!.Value;
+        harness.AdvanceTo(new DateTimeOffset(sunsetUtc, TimeSpan.Zero).AddSeconds(1));
+
+        Assert.Equal(["turn_on"], harness.PlaylistTurnOnCalls);
+        Assert.Equal("off", harness.GetEntityState(PlaylistEntityId));
+        Assert.Contains(harness.Wled.PostedPayloads, p => p["on"]?.GetValue<bool>() == true && p["ps"] is not null);
+
+        var postsBeforeEcho = harness.Wled.PostedPayloads.Count;
+
+        // Delayed HA state_changed echo arrives -> ignored as own change (no duplicate preset apply)
+        harness.SetPlaylist("on", userId: NetDaemonUserId);
+        Assert.Equal(postsBeforeEcho, harness.Wled.PostedPayloads.Count);
+
+        // Rotation continues normally on the next 12-minute cycle
+        harness.AdvanceBy(TimeSpan.FromMinutes(KitchenCabinetWled.EffectCycleIntervalMinutes));
+        Assert.Equal(postsBeforeEcho + 1, harness.Wled.PostedPayloads.Count);
+    }
+
+    [Fact]
     public void PresetSelectChanged_ByMatchingSelfIdentity_DoesNotAutoPause_WhileMismatchDoes()
     {
         var harness = new TestHarness(startTime: LocalTime(2026, 12, 15, 19, 0));
@@ -404,7 +436,8 @@ public class KitchenCabinetWledTests
             string playlistState = "on",
             string presetSelectState = "unknown",
             string? currentUserId = NetDaemonUserId,
-            string? serviceCallEchoUserId = NetDaemonUserId)
+            string? serviceCallEchoUserId = NetDaemonUserId,
+            bool deferPlaylistServiceEcho = false)
         {
             _identity = new FakeHomeAssistantIdentity(currentUserId);
             Coordinates.Local = new Coordinates(41.8781, -87.6298, 180);
@@ -418,12 +451,18 @@ public class KitchenCabinetWledTests
                     if (service == "turn_off")
                     {
                         PlaylistTurnOffCalls.Add(service);
-                        _ha.SetState(PlaylistEntityId, "off", userId: serviceCallEchoUserId);
+                        if (!deferPlaylistServiceEcho)
+                        {
+                            _ha.SetState(PlaylistEntityId, "off", userId: serviceCallEchoUserId);
+                        }
                     }
                     else if (service == "turn_on")
                     {
                         PlaylistTurnOnCalls.Add(service);
-                        _ha.SetState(PlaylistEntityId, "on", userId: serviceCallEchoUserId);
+                        if (!deferPlaylistServiceEcho)
+                        {
+                            _ha.SetState(PlaylistEntityId, "on", userId: serviceCallEchoUserId);
+                        }
                     }
                 }
             };

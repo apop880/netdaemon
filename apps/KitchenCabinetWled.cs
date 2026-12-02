@@ -484,21 +484,23 @@ public class KitchenCabinetWled : IDisposable
         {
             case LightMode.Evening:
                 CancelEveningEndGraceTimer();
-                if (isSunsetTransition && _playlist is not null && _playlist.IsOff())
+                var resetPlaylistAtSunset = isSunsetTransition && _playlist is not null && _playlist.IsOff();
+                if (resetPlaylistAtSunset)
                 {
                     _logger.LogInformation("KitchenCabinetWled: Sunset — resetting playlist to on");
                     RecordOwnPlaylistChange("on");
-                    _playlist.TurnOn();
+                    _playlist!.TurnOn();
                 }
-
-                if (IsPlaylistOff())
+                else if (IsPlaylistOff())
                 {
                     _logger.LogInformation("KitchenCabinetWled: Evening mode active with playlist off — staying paused");
                     StopEveningTimers();
                     return;
                 }
 
-                RunGuardedAsync(() => StartEveningModeAsync(_cts.Token), "starting evening mode");
+                RunGuardedAsync(
+                    () => StartEveningModeAsync(_cts.Token, ignoreStalePlaylistOff: resetPlaylistAtSunset),
+                    "starting evening mode");
                 break;
 
             case LightMode.Night:
@@ -764,12 +766,12 @@ public class KitchenCabinetWled : IDisposable
         _eveningEndGraceSubscription = null;
     }
 
-    private async Task StartEveningModeAsync(CancellationToken ct)
+    private async Task StartEveningModeAsync(CancellationToken ct, bool ignoreStalePlaylistOff = false)
     {
         await _wledIoLock.WaitAsync(ct);
         try
         {
-            if (_nightMode.IsActive || IsPlaylistOff())
+            if (_nightMode.IsActive || (!ignoreStalePlaylistOff && IsPlaylistOff()))
             {
                 return;
             }
