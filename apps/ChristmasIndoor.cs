@@ -245,7 +245,7 @@ public class ChristmasIndoor : IDisposable
     {
         if (change.New?.Attributes?.EffectList is { Count: > 0 } newEffectList)
         {
-            var newSet = new HashSet<string>(newEffectList, StringComparer.Ordinal);
+            var newSet = new HashSet<string>(newEffectList.Where(IsRotatableEffect), StringComparer.Ordinal);
             var listUpdated = false;
             var wasEmpty = false;
 
@@ -375,9 +375,16 @@ public class ChristmasIndoor : IDisposable
         }
     }
 
+    internal static bool IsRotatableEffect(string? effect) =>
+        !string.IsNullOrWhiteSpace(effect)
+        && !effect.Equals("off", StringComparison.OrdinalIgnoreCase);
+
     private static List<string> ShuffleEffects(IEnumerable<string> effects)
     {
-        var list = effects.Distinct(StringComparer.Ordinal).ToArray();
+        var list = effects
+            .Where(IsRotatableEffect)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
         Random.Shared.Shuffle(list);
         return [.. list];
     }

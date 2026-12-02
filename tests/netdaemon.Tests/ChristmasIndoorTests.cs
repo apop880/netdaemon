@@ -317,10 +317,47 @@ public class ChristmasIndoorTests
             playlistState: "on");
         using var app = harness.CreateApp();
 
-        harness.SetTree(state: "on", effect: "Aurora", effectList: ["Aurora", "Twinkle"], userId: null);
+        harness.SetTree(state: "on", effect: "Aurora", effectList: ["off", "Aurora", "Twinkle"], userId: null);
         harness.AdvanceBy(ChristmasIndoor.RotationInterval);
 
         Assert.Equal(["Twinkle"], harness.TreeTurnOnEffects);
+    }
+
+    [Fact]
+    public void Rotation_ExcludesOffEffectFromInitialAndUpdatedLists()
+    {
+        var harness = new TestHarness(
+            treeState: "on",
+            treeEffect: "Sparkle",
+            effectList: ["off", "Off", "Sparkle", "CandyCane"],
+            playlistState: "on");
+        using var app = harness.CreateApp();
+
+        // Cycle several times; "off" / "Off" must never be selected
+        for (var i = 0; i < 6; i++)
+        {
+            harness.AdvanceBy(ChristmasIndoor.RotationInterval);
+            var selected = harness.TreeTurnOnEffects[^1];
+            Assert.False(string.Equals(selected, "off", StringComparison.OrdinalIgnoreCase));
+            harness.SetTree(state: "on", effect: selected, effectList: ["off", "Off", "Sparkle", "CandyCane"], userId: NetDaemonUserId);
+        }
+
+        Assert.Equal(["CandyCane", "Sparkle", "CandyCane", "Sparkle", "CandyCane", "Sparkle"], harness.TreeTurnOnEffects);
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+    }
+
+    [Fact]
+    public void Rotation_DoesNothingWhenEffectListOnlyContainsOff()
+    {
+        var harness = new TestHarness(
+            treeState: "on",
+            treeEffect: "off",
+            effectList: ["off"],
+            playlistState: "on");
+        using var app = harness.CreateApp();
+
+        harness.AdvanceBy(ChristmasIndoor.RotationInterval);
+        Assert.Empty(harness.TreeTurnOnEffects);
     }
 
     [Fact]
