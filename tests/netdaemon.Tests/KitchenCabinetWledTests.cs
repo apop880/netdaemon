@@ -420,6 +420,110 @@ public class KitchenCabinetWledTests
         Assert.Equal(postsBeforeHoldCycle, harness.Wled.PostedPayloads.Count);
     }
 
+    [Fact]
+    public void ResolveAppliedFingerprint_HandlesStalePostResponseAndOptionalBrightness()
+    {
+        var fallback = new KitchenCabinetWled.WledStateFingerprint(
+            IsOn: true, PresetId: 18, Brightness: 255, EffectId: null, PaletteId: null, Speed: null, Intensity: null, PrimaryColor: null);
+
+        // Stale POST response returning previous native preset (ps=17) while applying ps=18
+        var nativeEntry = new KitchenCabinetWled.ActivePresetEntry("Christmas Scan Dual", DevicePresetId: 18, ExpectedBrightness: 255);
+        var stalePreviousPreset = new KitchenCabinetWled.WledStateFingerprint(
+            IsOn: true, PresetId: 17, Brightness: 255, EffectId: 80, PaletteId: 4, Speed: 40, Intensity: 120, PrimaryColor: [255, 196, 130]);
+
+        var resolved = KitchenCabinetWled.ResolveAppliedFingerprint(nativeEntry, fallback, stalePreviousPreset);
+        Assert.Equal(18, resolved.PresetId);
+        Assert.Equal(255, resolved.Brightness);
+
+        // Stale POST response from night mode (ps=-1, bri=38) while applying preset with saved bri=180
+        var dimEntry = new KitchenCabinetWled.ActivePresetEntry("Evening - Dim", DevicePresetId: 5, ExpectedBrightness: 180);
+        var dimFallback = fallback with { PresetId = 5, Brightness = 180 };
+        var staleNightState = new KitchenCabinetWled.WledStateFingerprint(
+            IsOn: true, PresetId: -1, Brightness: 38, EffectId: 0, PaletteId: 0, Speed: 128, Intensity: 128, PrimaryColor: [255, 196, 130]);
+
+        var resolvedDim = KitchenCabinetWled.ResolveAppliedFingerprint(dimEntry, dimFallback, staleNightState);
+        Assert.Equal(5, resolvedDim.PresetId);
+        Assert.Equal(180, resolvedDim.Brightness);
+
+        // Native preset without saved "bri" preserves current brightness from stale response
+        var noBriEntry = new KitchenCabinetWled.ActivePresetEntry("Christmas - No Bri", DevicePresetId: 18, ExpectedBrightness: null);
+        var staleBri200 = stalePreviousPreset with { Brightness = 200 };
+        var resolvedNoBri = KitchenCabinetWled.ResolveAppliedFingerprint(noBriEntry, fallback, staleBri200);
+        Assert.Equal(18, resolvedNoBri.PresetId);
+        Assert.Equal(200, resolvedNoBri.Brightness);
+
+        // Synchronous response matching target preset ID uses response directly
+        var syncedResponse = stalePreviousPreset with { PresetId = 18, Brightness = 255 };
+        var resolvedSynced = KitchenCabinetWled.ResolveAppliedFingerprint(nativeEntry, fallback, syncedResponse);
+        Assert.Equal(syncedResponse, resolvedSynced);
+
+        // Null response keeps fallback
+        var resolvedNull = KitchenCabinetWled.ResolveAppliedFingerprint(nativeEntry, fallback, null);
+        Assert.Equal(fallback, resolvedNull);
+    }
+
+    [Fact]
+    public void Watchdog_DoesNotAutoPause_WhenNativePresetPostReturnsPreviousPresetId()
+    {
+        var harness = new TestHarness(startTime: LocalTime(2026, 12, 15, 19, 0));
+        harness.Wled.DeferNativePresetApply = true;
+        harness.Wled.CurrentPresetId = 17;
+        using var app = harness.CreateApp();
+
+        // First watchdog poll after startup native preset apply must NOT auto-pause
+        harness.AdvanceBy(TimeSpan.FromSeconds(KitchenCabinetWled.ManualEditPollSeconds));
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+        Assert.Equal("on", harness.GetEntityState(PlaylistEntityId));
+
+        // 12-minute cycle transitions to another native preset while WLED returns previous ps in POST response
+        var firstPresetId = harness.Wled.PostedPayloads[0]["ps"]!.GetValue<int>();
+        harness.AdvanceBy(TimeSpan.FromMinutes(KitchenCabinetWled.EffectCycleIntervalMinutes));
+        Assert.Equal(2, harness.Wled.PostedPayloads.Count);
+        var secondPresetId = harness.Wled.PostedPayloads[1]["ps"]!.GetValue<int>();
+        Assert.NotEqual(firstPresetId, secondPresetId);
+
+        // 30 seconds later, watchdog polls GET /json/state (which now has secondPresetId) -> must NOT auto-pause
+        harness.AdvanceBy(TimeSpan.FromSeconds(KitchenCabinetWled.ManualEditPollSeconds));
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+        Assert.Equal("on", harness.GetEntityState(PlaylistEntityId));
+
+        // Genuine manual change afterward STILL auto-pauses
+        harness.Wled.CurrentPresetId = 99;
+        harness.AdvanceBy(TimeSpan.FromSeconds(KitchenCabinetWled.ManualEditPollSeconds));
+        Assert.Equal(["turn_off"], harness.PlaylistTurnOffCalls);
+        Assert.Equal("off", harness.GetEntityState(PlaylistEntityId));
+    }
+
+    [Fact]
+    public void Watchdog_DoesNotAutoPause_WhenDeferredNativePresetChangesBrightness()
+    {
+        var harness = new TestHarness(startTime: LocalTime(2026, 12, 15, 19, 0));
+        harness.Wled.DeferNativePresetApply = true;
+        // Start from Night Mode-like state (ps=-1, bri=38) and configure presets with distinct brightnesses
+        harness.Wled.CurrentPresetId = -1;
+        harness.Wled.Brightness = 38;
+        harness.Wled.SetPresetBrightness(10, 180);
+        harness.Wled.SetPresetBrightness(11, 255);
+        using var app = harness.CreateApp();
+
+        // Watchdog poll after startup transition (bri=38 -> preset's saved bri) must NOT auto-pause
+        harness.AdvanceBy(TimeSpan.FromSeconds(KitchenCabinetWled.ManualEditPollSeconds));
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+        Assert.Equal("on", harness.GetEntityState(PlaylistEntityId));
+
+        // Cycle to the other preset with a different saved brightness (180 <-> 255)
+        harness.AdvanceBy(TimeSpan.FromMinutes(KitchenCabinetWled.EffectCycleIntervalMinutes));
+        harness.AdvanceBy(TimeSpan.FromSeconds(KitchenCabinetWled.ManualEditPollSeconds));
+        Assert.Empty(harness.PlaylistTurnOffCalls);
+        Assert.Equal("on", harness.GetEntityState(PlaylistEntityId));
+
+        // Genuine manual brightness edit STILL auto-pauses
+        harness.Wled.Brightness = 100;
+        harness.AdvanceBy(TimeSpan.FromSeconds(KitchenCabinetWled.ManualEditPollSeconds));
+        Assert.Equal(["turn_off"], harness.PlaylistTurnOffCalls);
+        Assert.Equal("off", harness.GetEntityState(PlaylistEntityId));
+    }
+
     private sealed class TestHarness
     {
         private readonly FakeHaContext _ha = new();
@@ -541,13 +645,28 @@ public class KitchenCabinetWledTests
             [11] = "Christmas - Crimson Candle"
         };
 
+        private readonly Dictionary<int, int?> _presetBrightness = new()
+        {
+            [1] = KitchenCabinetWled.FullBrightness,
+            [2] = KitchenCabinetWled.FullBrightness,
+            [10] = KitchenCabinetWled.FullBrightness,
+            [11] = KitchenCabinetWled.FullBrightness
+        };
+
         public List<JsonObject> PostedPayloads { get; } = [];
         public bool IsOn { get; set; } = true;
         public int CurrentPresetId { get; set; } = -1;
         public int Brightness { get; set; } = KitchenCabinetWled.FullBrightness;
         public bool SimulateNextGetError { get; set; }
+        public bool DeferNativePresetApply { get; set; }
 
-        public void AddPreset(int id, string name) => _presets[id] = name;
+        public void AddPreset(int id, string name, int? brightness = KitchenCabinetWled.FullBrightness)
+        {
+            _presets[id] = name;
+            _presetBrightness[id] = brightness;
+        }
+
+        public void SetPresetBrightness(int id, int? brightness) => _presetBrightness[id] = brightness;
 
         public string? GetPresetName(int id) => _presets.GetValueOrDefault(id);
 
@@ -593,8 +712,21 @@ public class KitchenCabinetWledTests
 
                 if (payload["ps"] is JsonValue psVal && psVal.TryGetValue<int>(out var ps))
                 {
+                    var responseBeforeDeferredApply = DeferNativePresetApply ? BuildStateJson() : null;
                     CurrentPresetId = ps;
-                    Brightness = KitchenCabinetWled.FullBrightness;
+                    if (_presetBrightness.TryGetValue(ps, out var presetBri))
+                    {
+                        if (presetBri is int briValue)
+                        {
+                            Brightness = briValue;
+                        }
+                    }
+                    else
+                    {
+                        Brightness = KitchenCabinetWled.FullBrightness;
+                    }
+
+                    return JsonResponse(responseBeforeDeferredApply ?? BuildStateJson());
                 }
                 else if (payload["seg"] is not null)
                 {
@@ -616,11 +748,10 @@ public class KitchenCabinetWledTests
 
             foreach (var (id, name) in _presets.OrderBy(kvp => kvp.Key))
             {
-                obj[id.ToString()] = new JsonObject
+                var presetNode = new JsonObject
                 {
                     ["n"] = name,
                     ["on"] = true,
-                    ["bri"] = KitchenCabinetWled.FullBrightness,
                     ["seg"] = new JsonArray
                     {
                         new JsonObject
@@ -633,6 +764,16 @@ public class KitchenCabinetWledTests
                         }
                     }
                 };
+
+                var bri = _presetBrightness.TryGetValue(id, out var configuredBri)
+                    ? configuredBri
+                    : KitchenCabinetWled.FullBrightness;
+                if (bri is int briVal)
+                {
+                    presetNode["bri"] = briVal;
+                }
+
+                obj[id.ToString()] = presetNode;
             }
 
             return obj;

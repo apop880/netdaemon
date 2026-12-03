@@ -46,12 +46,13 @@ public class KitchenCabinetWled : IDisposable
         int? Custom3 = null,
         bool? Option1 = null);
 
-    internal sealed record WledDevicePreset(int Id, string Name);
+    internal sealed record WledDevicePreset(int Id, string Name, int? Brightness = null);
 
     internal sealed record ActivePresetEntry(
         string Name,
         int? DevicePresetId = null,
-        WledPreset? FallbackPreset = null);
+        WledPreset? FallbackPreset = null,
+        int? ExpectedBrightness = null);
 
     internal sealed record WledStateFingerprint(
         bool IsOn,
@@ -318,7 +319,11 @@ public class KitchenCabinetWled : IDisposable
                 continue;
             }
 
-            results.Add(new WledDevicePreset(id, name));
+            int? brightness = TryGetInt(presetObj["bri"], out var parsedBri) && parsedBri > 0
+                ? parsedBri
+                : null;
+
+            results.Add(new WledDevicePreset(id, name, brightness));
         }
 
         results.Sort((a, b) => a.Id.CompareTo(b.Id));
@@ -336,7 +341,7 @@ public class KitchenCabinetWled : IDisposable
             var taggedHolidayPresets = ParseTaggedPresets(presetsJson, keyword);
             if (taggedHolidayPresets.Count > 0)
             {
-                return [.. taggedHolidayPresets.Select(p => new ActivePresetEntry(p.Name, DevicePresetId: p.Id))];
+                return [.. taggedHolidayPresets.Select(p => new ActivePresetEntry(p.Name, DevicePresetId: p.Id, ExpectedBrightness: p.Brightness))];
             }
 
             if (holiday.Holiday == Holiday.Christmas)
@@ -348,7 +353,7 @@ public class KitchenCabinetWled : IDisposable
         var taggedEveningPresets = ParseTaggedPresets(presetsJson, DefaultEveningTag);
         if (taggedEveningPresets.Count > 0)
         {
-            return [.. taggedEveningPresets.Select(p => new ActivePresetEntry(p.Name, DevicePresetId: p.Id))];
+            return [.. taggedEveningPresets.Select(p => new ActivePresetEntry(p.Name, DevicePresetId: p.Id, ExpectedBrightness: p.Brightness))];
         }
 
         return [.. EveningPresets.Select(p => new ActivePresetEntry(p.Name, FallbackPreset: p))];
@@ -447,6 +452,36 @@ public class KitchenCabinetWled : IDisposable
         }
 
         return new WledStateFingerprint(isOn, ps, bri, fx, pal, sx, ix, primaryColor);
+    }
+
+    internal static WledStateFingerprint ResolveAppliedFingerprint(
+        ActivePresetEntry entry,
+        WledStateFingerprint fallbackFingerprint,
+        WledStateFingerprint? responseFingerprint)
+    {
+        if (responseFingerprint is null)
+        {
+            return fallbackFingerprint;
+        }
+
+        if (entry.DevicePresetId is int expectedId)
+        {
+            if (responseFingerprint.PresetId == expectedId)
+            {
+                return entry.ExpectedBrightness is int expectedBri && responseFingerprint.Brightness != expectedBri
+                    ? responseFingerprint with { Brightness = expectedBri }
+                    : responseFingerprint;
+            }
+
+            // WLED defers loading presets from flash until after returning the HTTP "v":true response,
+            // so responseFingerprint can still reflect the previous preset (e.g. ps=17 while applying ps=18).
+            var expectedBrightness = entry.ExpectedBrightness
+                ?? (responseFingerprint.Brightness > 0 ? responseFingerprint.Brightness : FullBrightness);
+
+            return fallbackFingerprint with { Brightness = expectedBrightness };
+        }
+
+        return responseFingerprint;
     }
 
     internal static bool HasManualDivergence(WledStateFingerprint expected, WledStateFingerprint actual)
@@ -998,7 +1033,15 @@ public class KitchenCabinetWled : IDisposable
         {
             _logger.LogInformation("KitchenCabinetWled: Applying native preset '{Name}' (ps={Id})", entry.Name, presetId);
             payload = BuildNativePresetState(presetId, TransitionDuration);
-            fallbackFingerprint = new WledStateFingerprint(true, presetId, FullBrightness, null, null, null, null, null);
+            fallbackFingerprint = new WledStateFingerprint(
+                IsOn: true,
+                PresetId: presetId,
+                Brightness: entry.ExpectedBrightness ?? FullBrightness,
+                EffectId: null,
+                PaletteId: null,
+                Speed: null,
+                Intensity: null,
+                PrimaryColor: null);
         }
         else if (entry.FallbackPreset is not null)
         {
@@ -1031,16 +1074,10 @@ public class KitchenCabinetWled : IDisposable
 
         var responseJson = await PostWledStateAsync(payload, ct);
         var responseFingerprint = ParseStateFingerprint(responseJson);
-        if (responseFingerprint is not null)
+        var resolvedFingerprint = ResolveAppliedFingerprint(entry, fallbackFingerprint, responseFingerprint);
+        lock (_stateLock)
         {
-            var resolvedFingerprint = entry.DevicePresetId is int expectedId && responseFingerprint.PresetId <= 0
-                ? responseFingerprint with { PresetId = expectedId }
-                : responseFingerprint;
-
-            lock (_stateLock)
-            {
-                _lastFingerprint = resolvedFingerprint;
-            }
+            _lastFingerprint = resolvedFingerprint;
         }
     }
 
