@@ -7,6 +7,7 @@ using HomeAssistantGenerated;
 using Microsoft.Extensions.Logging.Abstractions;
 using NetDaemon.HassModel;
 using NetDaemon.HassModel.Entities;
+using Occurify.Astro;
 
 namespace netdaemon.Tests;
 
@@ -361,22 +362,26 @@ public class ChristmasIndoorTests
     }
 
     [Fact]
-    public void OverCabinetLights_TurnsOnAt5PmAndOffAt11Pm_WhenPlugAndTwinklyAvailable()
+    public void OverCabinetLights_TurnsOnAtSunsetAndOffAt11Pm_WhenPlugAndTwinklyAvailable()
     {
+        var startTime = LocalTime(2026, 12, 5, 14, 0);
         var harness = new TestHarness(
-            startTime: LocalTime(2026, 12, 5, 16, 30),
+            startTime: startTime,
             treeState: "off",
             overCabinetState: "off");
         using var app = harness.CreateApp();
 
         Assert.Empty(harness.OverCabinetCalls);
 
-        // 4:59 PM -> still off
-        harness.AdvanceTo(LocalTime(2026, 12, 5, 16, 59));
+        var sunsetUtc = AstroInstants.LocalSunsets.GetNextUtcInstant(startTime.UtcDateTime)!.Value;
+        var sunset = new DateTimeOffset(sunsetUtc, TimeSpan.Zero);
+
+        // 1 second before sunset -> still off
+        harness.AdvanceTo(sunset.AddSeconds(-1));
         Assert.Empty(harness.OverCabinetCalls);
 
-        // 5:00 PM -> turns on
-        harness.AdvanceTo(LocalTime(2026, 12, 5, 17, 0));
+        // Sunset -> turns on
+        harness.AdvanceTo(sunset);
         Assert.Equal(["turn_on"], harness.OverCabinetCalls);
 
         // 10:59 PM -> still on
@@ -391,13 +396,15 @@ public class ChristmasIndoorTests
     [Fact]
     public void OverCabinetLights_SkipsEveningSchedule_WhenTwinklyDeactivated()
     {
+        var startTime = LocalTime(2026, 7, 10, 16, 30);
         var harness = new TestHarness(
-            startTime: LocalTime(2026, 7, 10, 16, 30),
+            startTime: startTime,
             treeState: null, // Twinkly integration disabled in HA
             overCabinetState: "off");
         using var app = harness.CreateApp();
 
-        harness.AdvanceTo(LocalTime(2026, 7, 10, 17, 0));
+        var sunsetUtc = AstroInstants.LocalSunsets.GetNextUtcInstant(startTime.UtcDateTime)!.Value;
+        harness.AdvanceTo(new DateTimeOffset(sunsetUtc, TimeSpan.Zero));
         Assert.Empty(harness.OverCabinetCalls);
 
         // Even if the smart plug is repurposed and manually turned on off-season, 11 PM leaves it alone
@@ -409,13 +416,15 @@ public class ChristmasIndoorTests
     [Fact]
     public void OverCabinetLights_SkipsEveningSchedule_WhenPlugIsUnavailable()
     {
+        var startTime = LocalTime(2026, 12, 5, 14, 0);
         var harness = new TestHarness(
-            startTime: LocalTime(2026, 12, 5, 16, 30),
+            startTime: startTime,
             treeState: "off",
             overCabinetState: "unavailable");
         using var app = harness.CreateApp();
 
-        harness.AdvanceTo(LocalTime(2026, 12, 5, 17, 0));
+        var sunsetUtc = AstroInstants.LocalSunsets.GetNextUtcInstant(startTime.UtcDateTime)!.Value;
+        harness.AdvanceTo(new DateTimeOffset(sunsetUtc, TimeSpan.Zero));
         harness.AdvanceTo(LocalTime(2026, 12, 5, 23, 0));
         Assert.Empty(harness.OverCabinetCalls);
     }
@@ -423,13 +432,15 @@ public class ChristmasIndoorTests
     [Fact]
     public void OverCabinetLights_StillTurnsOffAt11Pm_IfTwinklyBrieflyUnavailable()
     {
+        var startTime = LocalTime(2026, 12, 5, 14, 0);
         var harness = new TestHarness(
-            startTime: LocalTime(2026, 12, 5, 16, 30),
+            startTime: startTime,
             treeState: "off",
             overCabinetState: "off");
         using var app = harness.CreateApp();
 
-        harness.AdvanceTo(LocalTime(2026, 12, 5, 17, 0));
+        var sunsetUtc = AstroInstants.LocalSunsets.GetNextUtcInstant(startTime.UtcDateTime)!.Value;
+        harness.AdvanceTo(new DateTimeOffset(sunsetUtc, TimeSpan.Zero));
         Assert.Equal(["turn_on"], harness.OverCabinetCalls);
 
         // Twinkly drops Wi-Fi before 11 PM
@@ -443,7 +454,7 @@ public class ChristmasIndoorTests
     [Fact]
     public void OverCabinetLights_TurnsOnAtStartupOrWhenPluggedInMidEvening()
     {
-        // Starting inside 5-11 PM window with season active turns on immediately
+        // Starting inside sunset-11 PM window with season active turns on immediately
         var startupHarness = new TestHarness(
             startTime: LocalTime(2026, 12, 5, 18, 30),
             treeState: "off",
