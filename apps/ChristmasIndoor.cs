@@ -4,6 +4,7 @@ using System.Reactive.Disposables;
 using System.Threading;
 using NetDaemon.Extensions.Scheduler;
 using Occurify;
+using Occurify.Astro;
 using Occurify.Extensions;
 using Occurify.Reactive.Extensions;
 using Occurify.TimeZones;
@@ -15,8 +16,7 @@ public class ChristmasIndoor : IDisposable
 {
     internal static readonly TimeSpan RotationInterval = TimeSpan.FromMinutes(10);
     internal static readonly TimeSpan OwnEffectEchoWindow = TimeSpan.FromSeconds(60);
-    internal const int OverCabinetStartHour = 17;
-    internal const int OverCabinetEndHour = 23;
+    internal const int OverCabinetEndHour = NightMode.ScheduledStartHour;
 
     private readonly ILogger<ChristmasIndoor> _logger;
     private readonly IScheduler _scheduler;
@@ -26,6 +26,7 @@ public class ChristmasIndoor : IDisposable
     private readonly SelectEntity _mode;
     private readonly LightEntity _overCabinetLights;
     private readonly IHomeAssistantIdentity _identity;
+    private readonly IPeriodTimeline _daylightPeriod;
     private readonly IPeriodTimeline _overCabinetEveningPeriod;
     private readonly CompositeDisposable _subscriptions = new();
     private readonly Lock _lock = new();
@@ -42,6 +43,23 @@ public class ChristmasIndoor : IDisposable
         Entities entities,
         IScheduler scheduler,
         IHomeAssistantIdentity identity)
+        : this(
+            logger,
+            entities,
+            scheduler,
+            identity,
+            AstroPeriods.LocalDaytimes,
+            AstroInstants.LocalSunsets.To(TimeZoneInstants.DailyAt(hour: OverCabinetEndHour)))
+    {
+    }
+
+    internal ChristmasIndoor(
+        ILogger<ChristmasIndoor> logger,
+        Entities entities,
+        IScheduler scheduler,
+        IHomeAssistantIdentity identity,
+        IPeriodTimeline daylightPeriod,
+        IPeriodTimeline overCabinetEveningPeriod)
     {
         _logger = logger;
         _scheduler = scheduler;
@@ -51,9 +69,8 @@ public class ChristmasIndoor : IDisposable
         _mode = entities.Select.Twinkly49bf39Mode;
         _overCabinetLights = entities.Light.OverCabinetChristmasLights;
         _identity = identity;
-
-        _overCabinetEveningPeriod = TimeZoneInstants.DailyAt(hour: OverCabinetStartHour)
-            .To(TimeZoneInstants.DailyAt(hour: OverCabinetEndHour));
+        _daylightPeriod = daylightPeriod;
+        _overCabinetEveningPeriod = overCabinetEveningPeriod;
 
         if (_tree.Attributes?.EffectList is { Count: > 0 } initialEffects)
         {
@@ -82,7 +99,7 @@ public class ChristmasIndoor : IDisposable
             .StateChanges()
             .Subscribe(OnTwinklyModeChanged));
 
-        // Evening 5-11 PM schedule for over-cabinet Christmas lights (active only when plug & Twinkly are available)
+        // Sunset-11 PM schedule for over-cabinet Christmas lights (active only when plug & Twinkly are available)
         _subscriptions.Add(_overCabinetEveningPeriod.SubscribeStartEnd(
             OnOverCabinetEveningStart,
             OnOverCabinetEveningEnd,
@@ -119,14 +136,23 @@ public class ChristmasIndoor : IDisposable
         IsEntityAvailable(_overCabinetLights.State) && IsEntityAvailable(_tree.State);
 
     private bool IsInOverCabinetEveningWindow() =>
-        _overCabinetEveningPeriod.ContainsInstant(_scheduler.Now.UtcDateTime);
+        !_daylightPeriod.ContainsInstant(_scheduler.Now.UtcDateTime)
+        && _overCabinetEveningPeriod.ContainsInstant(_scheduler.Now.UtcDateTime);
 
     private void OnOverCabinetEveningStart()
     {
+        if (_scheduler.Now.LocalDateTime.Hour >= OverCabinetEndHour)
+        {
+            _logger.LogDebug(
+                "ChristmasIndoor: Sunset occurred at or after {EndHour}:00; keeping over-cabinet Christmas lights off",
+                OverCabinetEndHour);
+            return;
+        }
+
         if (!IsOverCabinetSeasonActive())
         {
             _logger.LogDebug(
-                "ChristmasIndoor: Skipping 5 PM over-cabinet lights start (overCabinet={OverCabinetState}, tree={TreeState})",
+                "ChristmasIndoor: Skipping sunset over-cabinet lights start (overCabinet={OverCabinetState}, tree={TreeState})",
                 _overCabinetLights.State, _tree.State);
             return;
         }
