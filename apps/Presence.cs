@@ -18,7 +18,7 @@ public class Presence
             },
             new()
             {
-                Entity = entities.Sensor.Pixel8ProWifiConnection,
+                Entity = entities.Sensor.JulieSPixel11ProWiFiConnection,
                 Topic = "location/julie"
             }
         };
