@@ -23,7 +23,7 @@ public class Notify(ILogger<Notify> logger, Services services)
 
     public void Julie(string message, string? title = null, string? tag = null,
         NotifyAction[]? actions = null, bool noAction = true, [CallerFilePath] string? callerPath = null)
-        => Send("mobile_app_pixel_8_pro", message, title, tag, actions, noAction, callerPath);
+        => Send("mobile_app_julie_s_pixel_11_pro", message, title, tag, actions, noAction, callerPath);
 
     public void All(string message, string? title = null, string? tag = null,
         NotifyAction[]? actions = null, bool noAction = true, [CallerFilePath] string? callerPath = null)
@@ -48,8 +48,8 @@ public class Notify(ILogger<Notify> logger, Services services)
                 case "mobile_app_cph2655":
                     services.Notify.MobileAppCph2655(message, title, data: data);
                     break;
-                case "mobile_app_pixel_8_pro":
-                    services.Notify.MobileAppPixel8Pro(message, title, data: data);
+                case "mobile_app_julie_s_pixel_11_pro":
+                    services.Notify.MobileAppJulieSPixel11Pro(message, title, data: data);
                     break;
                 default:
                     services.Notify.All(message, title, data: data);

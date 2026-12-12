@@ -20,7 +20,7 @@ public class NightModeTests
     private const string VacationModeEntityId = "input_boolean.vacation_mode";
     private const string ThermostatEntityId = "climate.thermostat_73_ca_44";
     private const string WeatherEntityId = "weather.pirateweather";
-    private const string JulieAlarmEntityId = "sensor.pixel_8_pro_next_alarm";
+    private const string JulieAlarmEntityId = "sensor.julie_s_pixel_11_pro_next_alarm";
     private const string AlexAlarmEntityId = "sensor.cph2655_next_alarm";
     private const string JulieBedEntityId = "input_boolean.julie_bed";
     private const string AlexBedEntityId = "input_boolean.alex_bed";

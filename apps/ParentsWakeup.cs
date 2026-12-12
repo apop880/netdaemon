@@ -21,7 +21,7 @@ public class ParentsWakeup : IDisposable
         [
             new()
             {
-                AlarmSensor = entities.Sensor.Pixel8ProNextAlarm,
+                AlarmSensor = entities.Sensor.JulieSPixel11ProNextAlarm,
                 BooleanLightPairs = [(entities.InputBoolean.JulieBed, entities.Light.JulieLamp)]
             },
             new()

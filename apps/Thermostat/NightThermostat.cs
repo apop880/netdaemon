@@ -33,7 +33,7 @@ public class NightThermostat : IDisposable
         _entities = entities;
         _nightMode = nightMode;
         _thermostat = entities.Climate.Thermostat73Ca44;
-        _julieAlarm = entities.Sensor.Pixel8ProNextAlarm;
+        _julieAlarm = entities.Sensor.JulieSPixel11ProNextAlarm;
         _alexAlarm = entities.Sensor.Cph2655NextAlarm;
 
         // React to centralized NightMode state transitions
