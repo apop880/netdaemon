@@ -12,6 +12,7 @@ publish
 !.gitignore
 *.yaml
 kidswakeup.audio.json
+kidswakeup.audio.cache.json
 kidswakeup.state.json
 tools/deploy-ui/ui/node_modules/
 tools/deploy-ui/__pycache__/
