@@ -11,9 +11,8 @@ namespace HomeAssistantApps;
 public class KidsWakeup
 {
 
-    public KidsWakeup(ILogger<KidsWakeup> logger, IHaContext ha, Entities entities, Notify notify, IConfiguration configuration, IHostEnvironment environment)
+    public KidsWakeup(ILogger<KidsWakeup> logger, IHaContext ha, Entities entities, Notify notify, IConfiguration configuration, IHostEnvironment environment, WakeupPlaylistProvider playlistProvider)
     {
-        var audioConfigByKey = LoadAudioConfig(logger, configuration, environment);
         var playbackStatePath = ResolvePath(configuration.GetValue("KidsWakeup:PlaybackStatePath", "kidswakeup.state.json"), environment.ContentRootPath);
         var secondaryTrackState = LoadPlaybackState(logger, playbackStatePath);
         object stateLock = new();
@@ -24,15 +23,13 @@ public class KidsWakeup
                 ConfigKey = "MorganWakeup",
                 Entity = entities.InputBoolean.MorganWakeup,
                 LinkedBedtime = entities.InputBoolean.MorganBed,
-                LinkedMediaPlayer = entities.MediaPlayer.MorgansRoomSpeaker,
-                AudioConfig = GetAudioConfig(audioConfigByKey, "MorganWakeup", logger)
+                LinkedMediaPlayer = entities.MediaPlayer.MorgansRoomSpeaker
             },
             new() {
                 ConfigKey = "MarcyWakeup",
                 Entity = entities.InputBoolean.MarcyWakeup,
                 LinkedBedtime = entities.InputBoolean.MarcyBed,
-                LinkedMediaPlayer = entities.MediaPlayer.MarcysRoomSpeaker,
-                AudioConfig = GetAudioConfig(audioConfigByKey, "MarcyWakeup", logger)
+                LinkedMediaPlayer = entities.MediaPlayer.MarcysRoomSpeaker
             }
         };
 
@@ -69,14 +66,18 @@ public class KidsWakeup
                     cfg.LinkedBedtime.TurnOff();
                     cfg.LinkedMediaPlayer.VolumeSet(0.5);
 
+                    var audioConfigTask = playlistProvider.GetAudioConfigAsync(cfg.ConfigKey);
+                    await Task.Delay(3000);
+                    var audioConfig = await audioConfigTask;
+
                     var selectedAudioFiles = new List<string>();
-                    if (!string.IsNullOrWhiteSpace(cfg.AudioConfig.FirstAudioFile))
+                    if (!string.IsNullOrWhiteSpace(audioConfig.FirstAudioFile))
                     {
-                        selectedAudioFiles.Add(cfg.AudioConfig.FirstAudioFile);
+                        selectedAudioFiles.Add(audioConfig.FirstAudioFile);
                     }
 
-                    var secondaryAudioFiles = cfg.AudioConfig.AdditionalAudioFiles
-                        .Where(file => !string.Equals(file, cfg.AudioConfig.FirstAudioFile, StringComparison.OrdinalIgnoreCase))
+                    var secondaryAudioFiles = audioConfig.AdditionalAudioFiles
+                        .Where(file => !string.Equals(file, audioConfig.FirstAudioFile, StringComparison.OrdinalIgnoreCase))
                         .Where(file => !string.IsNullOrWhiteSpace(file))
                         .ToList();
 
@@ -92,9 +93,7 @@ public class KidsWakeup
                         cfg.Entity.TurnOff();
                         return;
                     }
-                    
-                    await Task.Delay(3000);
-                    
+
                     // Start with first file
                     int currentFileIndex = 0;
                     cfg.LinkedMediaPlayer.PlayMedia(new {
@@ -133,57 +132,6 @@ public class KidsWakeup
                 cfg.Entity!.TurnOff();
             });
         }
-    }
-
-    private static Dictionary<string, KidsWakeupAudioConfig> LoadAudioConfig(ILogger<KidsWakeup> logger, IConfiguration configuration, IHostEnvironment environment)
-    {
-        var configuredPath = configuration.GetValue("KidsWakeup:AudioConfigPath", "kidswakeup.audio.json");
-        if (string.IsNullOrWhiteSpace(configuredPath))
-        {
-            logger.LogWarning("KidsWakeup audio config path is missing.");
-            return [];
-        }
-
-        var fullPath = Path.IsPathRooted(configuredPath)
-            ? configuredPath
-            : Path.Combine(environment.ContentRootPath, configuredPath);
-
-        if (!File.Exists(fullPath))
-        {
-            logger.LogWarning("KidsWakeup audio config file not found at {Path}", fullPath);
-            return [];
-        }
-
-        try
-        {
-            var json = File.ReadAllText(fullPath);
-            var audioConfig = JsonSerializer.Deserialize<Dictionary<string, KidsWakeupAudioConfig>>(json, new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true
-            });
-
-            return audioConfig ?? [];
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Failed to load KidsWakeup audio config from {Path}", fullPath);
-            return [];
-        }
-    }
-
-    private static KidsWakeupAudioConfig GetAudioConfig(Dictionary<string, KidsWakeupAudioConfig> audioConfigByKey, string key, ILogger<KidsWakeup> logger)
-    {
-        if (audioConfigByKey.TryGetValue(key, out var audioConfig))
-        {
-            return audioConfig;
-        }
-
-        logger.LogWarning("KidsWakeup audio config is missing key {Key}", key);
-        return new KidsWakeupAudioConfig
-        {
-            FirstAudioFile = string.Empty,
-            AdditionalAudioFiles = []
-        };
     }
 
     private static string ResolvePath(string? configuredPath, string contentRootPath)
@@ -276,7 +224,6 @@ public class KidsWakeupConfig
     public InputBooleanEntity? Entity { get; set; }
     public MediaPlayerEntity? LinkedMediaPlayer { get; set; }
     public InputBooleanEntity? LinkedBedtime { get; set; }
-    public required KidsWakeupAudioConfig AudioConfig { get; set; }
 }
 
 public class KidsWakeupAudioConfig

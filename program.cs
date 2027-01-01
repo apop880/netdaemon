@@ -39,6 +39,7 @@ try
                 .AddSingleton<HolidayCalendar>()
                 .AddSingleton<HomeAssistantIdentity>()
                 .AddSingleton<IHomeAssistantIdentity>(sp => sp.GetRequiredService<HomeAssistantIdentity>())
+                .AddSingleton<WakeupPlaylistProvider>()
                 .AddHostedService(sp => sp.GetRequiredService<HomeAssistantIdentity>());
             services.AddHttpClient("IgnoreSslClient")
                 .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
